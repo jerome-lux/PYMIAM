@@ -1,0 +1,11 @@
+# SHA256 of the five Python-2 reference goldens, copied verbatim from
+#   C:\Users\jerom\Nextcloud\Codes\python27\local-directions\
+# on 2026-10-04.  These files are the ONLY ground truth that exists for the
+# local-orientation algorithm.  Never regenerate them, never edit them.
+# Verify with:  pytest tests/test_vtk_reader.py
+
+4f211d94907eb698bfbb42410c78afe11b4084b27032ecef7d68e6edfff72b32  FILLED-PM5S-Etat0-100x100x100.vtk
+a9adc213dcf96101d1c1043702ff0e4bf61c103a555d4f974c54ab6e37f88ac7  SCALAR-R2-FILLED-PM5S-Etat0-100x100x100.vtk
+22224cdffc7f9e0452e25b5e0c66c49e860a13efaba7966b062593cc63e869bb  VEC-R2-FILLED-PM5S-Etat0-100x100x100.vtk
+bf350edc50abf7511afb2115e5eb909bd43b4ea595c9bb18a91744a0483de766  SCALAR-R2-SMOOTHED-FILLED-PM5S-Etat0-100x100x100.vtk
+45e3ba061ddac92cdf9d54e821fea0cec1751c55daec10d85ae74b1770b1ab67  VEC-R2-SMOOTHED-FILLED-PM5S-Etat0-100x100x100.vtk

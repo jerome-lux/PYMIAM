@@ -1,0 +1,79 @@
+# -*- coding: utf-8 -*-
+#
+#       sans titre.py
+#
+#       Copyright 2011 jlux <jlux@tohubohus>
+#
+#       This program is free software; you can redistribute it and/or modify
+#       it under the terms of the GNU General Public License as published by
+#       the Free Software Foundation; either version 2 of the License, or
+#       (at your option) any later version.
+#
+#       This program is distributed in the hope that it will be useful,
+#       but WITHOUT ANY WARRANTY; without even the implied warranty of
+#       MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+#       GNU General Public License for more details.
+#
+#       You should have received a copy of the GNU General Public License
+#       along with this program; if not, write to the Free Software
+#       Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston,
+#       MA 02110-1301, USA.
+
+
+import numpy as np
+import struct
+from pathlib import Path
+from numba import jit, uint16, prange, uint8, int64
+
+@jit(nopython=True,fastmath=True,parallel=True,nogil=True)
+def _
+
+def extract_vol_from_raw(ifilename,data_type,nx,ny,nz,xmin=0,xmax=None,ymin=0,ymax=None,zmin=0,zmax=None,lowmem=False):
+
+    """Extraction d'un sous volume d'une image raw. nx,ny,nz sont les nombres de voxels dans chaque directions
+    Retourne un numpy array du même type que data_type"""
+
+    if xmax is None:
+        xmax = nx
+    if ymax is None:
+        ymax = ny
+    if zmax is None:
+        zmax = nz
+
+    #Bounds checking
+    xmax = max(0,min(nx,xmax))
+    ymax = max(0,min(ny,ymax))
+    zmax = max(0,min(nz,zmax))
+
+    xmin = min(nx,max(0,xmin))
+    ymin = min(ny,max(0,ymin))
+    zmin = min(nz,max(0,zmin))
+
+
+    # ofilename="{}x{}x{}_{}".format(xmax-xmin,ymax-ymin,zmax-zmin,Path(ifilename).name)
+    nbytes=np.dtype(data_type).itemsize
+
+
+    if lowmem:
+        raw_image=open(ifilename,'rb')
+        array=np.zeros((xmax-xmin,ymax-ymin,zmax-zmin),dtype=data_type)
+        dtype='>'+str(xmax-xmin)+np.dtype(data_type).char
+
+        x_offset=xmin*nbytes
+        y_offset=ymin*nx*nbytes
+        z_offset=zmin*nx*ny*nbytes #slices à passer avant le début de la lecture
+        for z in range(zmax-zmin):
+            for y in range(ymax-ymin):
+                raw_image.seek(z_offset+z*nx*ny*nbytes+y_offset+y*nx*nbytes+x_offset)
+                e=struct.unpack(dtype,raw_image.read(np.dtype(data_type).itemsize*(xmax-xmin)))
+                #for x in xrange(xmax-xmin):
+                    #e=struct.unpack(">"+np.dtype(data_type).char,raw_image.read(np.dtype(data_type).itemsize))
+                array[:,y,z]=e
+
+    else:
+        raw_image = np.memmap(ifilename, dtype=data_type, order='F',mode='r',shape=(nx,ny,nz))
+        array = np.array(raw_image[xmin:xmax,ymin:ymax,zmin:zmax])
+
+    return array
+
+
