@@ -22,8 +22,10 @@ Replaces the 2015 file, half of whose writers were **dead**:
 
 The main API is ``read_image`` / ``write_image`` / ``read_scalar_field`` /
 ``read_vector_field`` / ``write_vector_field``, dispatching on the
-extension. The historical functions are kept as thin wrappers: see the
-"backward compatibility" section of ``docs/API.md``.
+extension, plus ``read_raw`` for headerless binary files (explicit
+dtype, shape and byte order). The historical functions are kept as
+thin wrappers: see the "backward compatibility" section of
+``docs/API.md``.
 
 The ordering trap
 -----------------
@@ -624,6 +626,161 @@ def write_vector_field(x, y, z, path, dataset="vectors", dtype=None):
         return
 
     _write_npy(stacked, path)
+
+
+# ---------------------------------------------------------------------------
+# Raw binary files -- no header: the user specifies everything
+# ---------------------------------------------------------------------------
+
+#: User-facing byte-order names -> numpy byte-order characters.
+_BYTE_ORDERS = {
+    "native": "=",
+    "little": "<",
+    "big": ">",
+    "<": "<",
+    ">": ">",
+    "=": "=",
+    "|": "|",
+}
+
+
+def read_raw(path, dtype, shape, endian="native"):
+    """Read a headerless binary file as a numpy array.
+
+    A raw file carries no metadata, so the user specifies
+    **everything** about the content; the function invents
+    nothing. The three specifications are mandatory in
+    practice: a wrong guess does not fail silently on the
+    values, it fails on the file size.
+
+    Parameters
+    ----------
+    path : str or os.PathLike
+        The raw file. Its size must be exactly
+        ``prod(shape) * dtype.itemsize`` bytes.
+    dtype : str or numpy dtype
+        The voxel type: ``"uint8"``, ``"int16"``,
+        ``"float32"``, ... A byte-order prefix in the string
+        (``"<f4"``, ``">i2"``) is accepted and must agree
+        with `endian`.
+    shape : int or sequence of int
+        The image dimensions, 1 to 4 axes (a bare ``int``
+        means a 1-D image), in **numpy (C) order**: the last
+        axis is the fastest varying one, as in every numpy
+        array. For the VTK / ITK raw convention (x-fastest),
+        use :func:`load_raw` or reshape the result.
+    endian : {"native", "little", "big", "<", ">", "="}
+        Byte order of the file. ``"native"`` (default) is the
+        byte order of the machine. Irrelevant for 1-byte
+        types (``uint8``, ...).
+
+    Returns
+    -------
+    ndarray
+        Array of the requested shape and **native** dtype: a
+        file written in a non-native byte order is byteswapped
+        on read, so ``arr.dtype`` is always the plain dtype
+        (``uint16``, ...) with the correct values.
+
+    Raises
+    ------
+    FileNotFoundError
+        `path` does not exist (or is not a regular file).
+    ValueError
+        Unknown `endian`; a `dtype` whose byte order disagrees
+        with `endian`; a `dtype` numpy does not know; a
+        `shape` that is not 1-4 positive integers; or a file
+        size that does not match ``prod(shape) * itemsize``.
+
+    Examples
+    --------
+    >>> arr = read_raw("volume.raw", "uint8", (256, 256, 128))
+    >>> arr = read_raw("swapped.raw", "int16", (640, 480),
+    ...                 endian="big")
+    >>> arr = read_raw("explicit.raw", ">i2", 1000)  # 1-D,
+    ...                                              # order in the dtype
+    """
+    # -- byte order ------------------------------------------------
+    # A byte-order prefix baked into a dtype *string* is the
+    # strongest specification: it wins over the "native"
+    # default, but must agree with an explicit `endian`.
+    dtype_order = None
+    if isinstance(dtype, str):
+        spec = dtype.strip()
+        if spec and spec[0] in "<>=":
+            dtype_order = spec[0]
+            dtype = spec[1:]
+
+    try:
+        order = _BYTE_ORDERS[str(endian).lower()]
+    except KeyError:
+        raise ValueError(
+            "unknown endian: {0!r} (expected: one of {1})".format(
+                endian, sorted(_BYTE_ORDERS))) from None
+
+    if dtype_order is not None and order not in ("=", dtype_order):
+        raise ValueError(
+            "endian {0!r} disagrees with the byte order baked "
+            "into dtype {1!r}".format(endian, dtype_order))
+
+    # an explicit order in the dtype string beats the "native"
+    # default; otherwise `endian` applies
+    if dtype_order is not None and order == "=":
+        order = dtype_order
+
+    try:
+        base = np.dtype(dtype)
+    except TypeError as exc:
+        raise ValueError(
+            "unknown dtype: {0!r} ({1})".format(dtype, exc)) from None
+
+    dtype_out = base if order == "=" else base.newbyteorder(order)
+
+    # -- shape ------------------------------------------------------
+    if isinstance(shape, (int, np.integer)):
+        shape = (int(shape),)
+    else:
+        shape = tuple(shape)
+    if not 1 <= len(shape) <= 4:
+        raise ValueError(
+            "shape must have 1 to 4 dimensions (got {0}: {1!r})".format(
+                len(shape), shape))
+    if not all(isinstance(n, (int, np.integer)) for n in shape):
+        raise ValueError(
+            "shape must be a sequence of integers (got {0!r})".format(
+                shape))
+    if any(n < 1 for n in shape):
+        raise ValueError(
+            "shape dimensions must be >= 1 (got {0!r})".format(shape))
+
+    # -- the file ----------------------------------------------------
+    path = os.fspath(path)
+    if not os.path.isfile(path):
+        raise FileNotFoundError(
+            "input file not found: {0}".format(path))
+
+    size = 1
+    for n in shape:
+        size *= n
+    nbytes = size * dtype_out.itemsize
+    actual = os.path.getsize(path)
+    if actual != nbytes:
+        raise ValueError(
+            "raw file size mismatch: {0} holds {1} bytes, "
+            "shape {2} of {3} needs {4} bytes".format(
+                path, actual, "x".join(str(n) for n in shape),
+                dtype_out.str, nbytes))
+
+    with open(path, "rb") as f:
+        arr = np.fromfile(f, dtype=dtype_out, count=size)
+
+    if dtype_out.byteorder not in ("=", "|"):
+        # non-native file: byteswap to the native order (exact:
+        # same values, no rounding), so the result always carries
+        # a plain dtype
+        arr = arr.astype(base)
+
+    return arr.reshape(shape)
 
 
 # ---------------------------------------------------------------------------

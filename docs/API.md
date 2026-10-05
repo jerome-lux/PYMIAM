@@ -574,6 +574,9 @@ def read_scalar_field(path, dataset=None, dtype=None)   -> ndarray
 def read_vector_field(path, dataset=None, dtype=None)   -> (x, y, z)
 def write_vector_field(x, y, z, path, dataset="vectors", dtype=None) -> None
 
+# headerless binary: the user specifies type, shape, byte order
+def read_raw(path, dtype, shape, endian="native")        -> ndarray
+
 # field + sidecar in a single pass
 def write_orientation_field(path, x, y, z, scalars, metadata=None,
                             vector_dataset="vectors",
@@ -632,6 +635,20 @@ behavior.
 `SPACING`/`ORIGIN` are ignored on read and equal
 `(1,1,1)`/`(0,0,0)` on write, as everywhere in pymiam
 (reasoning in unit voxels).
+
+`read_raw(path, dtype, shape, endian="native")` reads a
+**headerless** binary file: the user specifies the voxel
+type, the dimensions (1-4 axes, a bare `int` = 1-D, numpy
+C order) and the byte order (`"native"` / `"little"` /
+`"big"`, or a prefix baked into the dtype string, e.g.
+`">i2"`; both must agree when both are given). The file
+size must be exactly `prod(shape) * itemsize` — anything
+else is a `ValueError`, so a wrong guess fails loudly
+instead of returning a plausible-but-wrong array. A
+non-native file is byteswapped on read: the result always
+carries the plain native dtype with the correct values.
+For the VTK / ITK raw convention (x-fastest), `load_raw`
+keeps the historical behavior.
 
 ### 9.2 The ordering trap
 
