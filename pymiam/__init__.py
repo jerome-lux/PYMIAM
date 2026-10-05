@@ -1,12 +1,13 @@
 """pymiam -- analysis of porous medium images.
 
-Aggregation of the submodules. Each `import *` is guarded: a
-missing optional dependency (cupy, vtk, mayavi, SimpleITK, tvtk,
-PIL...) must not prevent the rest of the package from importing.
-The optional dependencies are imported inside the functions that
-use them (see `pymiam.analysis._import_cupy`, `pymiam.io`,
-`pymiam.filters`), so this guard only masks real import errors, and
-emits an explicit `RuntimeWarning`.
+    Aggregation of the submodules. Each `import *` is guarded: a
+    missing optional dependency (cupy, vtk, mayavi, tvtk, PIL,
+    numba...) must not prevent the rest of the package from
+    importing. The optional dependencies are imported inside the
+    functions that use them or under an import guard at module
+    level (see `pymiam.analysis._import_cupy`, `pymiam.io`,
+    `pymiam.filters`), so this guard only masks real import errors,
+    and emits an explicit `RuntimeWarning`.
 """
 import importlib
 import warnings

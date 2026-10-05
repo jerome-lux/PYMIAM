@@ -24,20 +24,361 @@
 import scipy.ndimage as nd
 import numpy as np
 
-def anisotropic_diffusion(img,dt=0.0625,it=10,conductance=2,mode="gradient"):
+# numba is an optional dependency (extras_require['kernels']):
+# imported under a guard so that the rest of the module -- and
+# `import pymiam` -- keep working without it. The diffusion
+# kernels are compiled only when numba is available.
+try:
+    from numba import njit, prange
+except ImportError:  # pragma: no cover - depends on the environment
+    njit = None
+    prange = None
 
-    """Perform it iteration of anisotropic diffusion with time step dt"""
+# scalar libm functions used inside the compiled kernels (stdlib,
+# always available; numba compiles them to the scalar calls)
+from math import exp, sqrt
 
-    import SimpleITK as sitk
-    data_type = img.dtype
-    itk_img = sitk.GetImageFromArray(img.astype(np.float32))
+# Conduction-function codes for the diffusion. numba does not
+# accept strings in nopython mode, so the validation of the
+# user-facing `option` happens in `anisotropic_diffusion`,
+# outside the compiled code.
+_PM_EXP = 1     # exp(-x^2)                    (Perona-Malik eq. 1)
+_PM_INV = 2     # 1 / (1 + x^2)                (Perona-Malik eq. 2)
+_PM_TUKEY = 3   # Tukey biweight, cutoff kappa*sqrt(2)
 
-    if mode == "curvature":
-        img=sitk.GetArrayFromImage(sitk.CurvatureAnisotropicDiffusion(itk_img,timeStep=dt,numberOfIterations=it,conductanceParameter=conductance))
+_SQRT2 = 1.4142135623730951
+
+# Regularizer of the curvature mode: the mean-curvature speed
+# (lap(I) - (grad I . H . grad I) / |grad I|^2) is divided by
+# |grad I|^2, which is 0 in a flat region; the speed is bounded
+# by adding eps to the denominator.
+_CURV_EPS = 1.0e-8
+
+
+if njit is not None:
+
+    # -----------------------------------------------------------------------
+    # Anisotropic diffusion kernels (numba)
+    # -----------------------------------------------------------------------
+    #
+    # The kernels walk the image with flat (C-order) indices: `src` and
+    # `dst` are 1-D views of the double buffer and `shape` holds the
+    # per-axis sizes, from which the per-axis coordinates are unraveled
+    # and the image borders detected.
+
+    @njit(inline="always", cache=True, error_model="numpy")
+    def _conductance(delta, kappa, option):
+        """Conduction function c(x), x = delta / kappa: how strongly a
+        gradient of size `delta` conducts the diffusion. The three
+        options are the Perona-Malik equations 1 and 2 and Tukey's
+        biweight (see the `anisotropic_diffusion` docstring)."""
+        if option == _PM_TUKEY:
+            cutoff = kappa * _SQRT2
+            if delta <= cutoff and delta >= -cutoff:
+                x = delta / cutoff
+                return 0.5 * (1.0 - x * x) * (1.0 - x * x)
+            return 0.0
+        x = delta / kappa
+        if option == _PM_INV:
+            return 1.0 / (1.0 + x * x)
+        return exp(-x * x)
+
+    @njit(inline="always", cache=True, error_model="numpy")
+    def _pm_step_impl(dst, src, shape, dt, kappa, option, spacing, stride):
+        """One Perona-Malik update: dst = src + dt * div(c * grad src).
+
+        The flux through the face between two adjacent voxels is
+        (c(delta) / spacing) * delta -- the discretization of the
+        MedPy reference implementation -- and the divergence at a
+        voxel is the difference between the outgoing and the incoming
+        flux, so the image border is zero-flux (Neumann). `src` is
+        frozen: every voxel is updated from the same snapshot, which
+        makes the result independent of the traversal order (the
+        parallel run is bit-identical to the serial one).
+        """
+        ndim = shape.shape[0]
+        for flat in prange(src.size):
+            # per-axis coordinates of the flat index (C order:
+            # flat = sum_ax idx[ax] * stride[ax]). Computed directly
+            # from `flat`: numba's parfors pass rejects a running
+            # remainder copied from the parallel loop index.
+            idx = np.empty(ndim, np.int64)
+            for ax in range(ndim):
+                idx[ax] = (flat // stride[ax]) % shape[ax]
+
+            val = src[flat]
+            div = 0.0
+            for ax in range(ndim):
+                s = stride[ax]
+                sp = spacing[ax]
+                # flux leaving the voxel through the + face
+                if idx[ax] + 1 < shape[ax]:
+                    delta = src[flat + s] - val
+                    div += _conductance(delta, kappa, option) / sp * delta
+                # flux entering the voxel through the - face
+                if idx[ax] > 0:
+                    delta = val - src[flat - s]
+                    div -= _conductance(delta, kappa, option) / sp * delta
+
+            dst[flat] = val + dt * div
+
+    @njit(inline="always", cache=True, error_model="numpy")
+    def _curv_step_impl(dst, src, shape, dt, kappa, option, spacing,
+                        stride):
+        """One curvature-driven update with a conductance factor:
+
+            dst = src + dt * c(|grad I| / kappa) *
+                      (lap(I) - (grad I . H . grad I) / |grad I|^2)
+
+        where H is the Hessian: the parenthesis is
+        |grad I| * div(grad I / |grad I|), the mean-curvature speed,
+        so the image is smoothed along the level lines. Derivatives are
+        central differences on a replicated (clamped) boundary, so the
+        border is diffused like the interior. `src` is frozen (Jacobi
+        pass): the parallel run is bit-identical to the serial one.
+        """
+        ndim = shape.shape[0]
+        for flat in prange(src.size):
+            # per-axis coordinates of the flat index (C order:
+            # flat = sum_ax idx[ax] * stride[ax]). Computed directly
+            # from `flat`: numba's parfors pass rejects a running
+            # remainder copied from the parallel loop index.
+            idx = np.empty(ndim, np.int64)
+            for ax in range(ndim):
+                idx[ax] = (flat // stride[ax]) % shape[ax]
+
+            val = src[flat]
+
+            # central first derivatives, Laplacian and diagonal of the
+            # Hessian along every axis
+            g = np.empty(ndim, np.float64)
+            hess = np.empty(ndim, np.float64)
+            lap = 0.0
+            for ax in range(ndim):
+                s = stride[ax]
+                sp = spacing[ax]
+                back = src[flat - s] if idx[ax] > 0 else val
+                fwd = src[flat + s] if idx[ax] + 1 < shape[ax] else val
+                g[ax] = (fwd - back) / (2.0 * sp)
+                hess[ax] = (fwd + back - 2.0 * val) / (sp * sp)
+                lap += hess[ax]
+
+            gnorm2 = 0.0
+            for ax in range(ndim):
+                gnorm2 += g[ax] * g[ax]
+
+            # grad I . H . grad I = sum_i g_i^2 I_ii
+            #                       + 2 sum_{i<j} g_i g_j I_ij
+            hg = 0.0
+            for ax in range(ndim):
+                hg += g[ax] * g[ax] * hess[ax]
+            for ax in range(ndim):
+                for ay in range(ax + 1, ndim):
+                    # clamped neighbours: a +1 offset can only
+                    # exceed the top of the axis, a -1 offset can
+                    # only underflow the bottom
+                    jaxp = idx[ax] + 1
+                    if jaxp >= shape[ax]:
+                        jaxp = shape[ax] - 1
+                    jaxm = idx[ax] - 1
+                    if jaxm < 0:
+                        jaxm = 0
+                    jayp = idx[ay] + 1
+                    if jayp >= shape[ay]:
+                        jayp = shape[ay] - 1
+                    jaym = idx[ay] - 1
+                    if jaym < 0:
+                        jaym = 0
+                    sax = (jaxp - idx[ax]) * stride[ax]
+                    saxm = (jaxm - idx[ax]) * stride[ax]
+                    sayp = (jayp - idx[ay]) * stride[ay]
+                    saym = (jaym - idx[ay]) * stride[ay]
+                    # I_ij = (I(p+i+j) - I(p+i-j) - I(p-i+j)
+                    #         + I(p-i-j)) / (4 s_i s_j)
+                    ppp = src[flat + sax + sayp]
+                    ppm = src[flat + sax + saym]
+                    pip = src[flat + saxm + sayp]
+                    pii = src[flat + saxm + saym]
+                    ixy = (ppp - ppm - pip + pii) / (
+                        4.0 * spacing[ax] * spacing[ay])
+                    hg += 2.0 * g[ax] * g[ay] * ixy
+
+            speed = lap - hg / (gnorm2 + _CURV_EPS)
+            dst[flat] = val + dt * _conductance(
+                sqrt(gnorm2), kappa, option) * speed
+
+    def _pm_kernel_parallel(dst, src, shape, dt, kappa, option, spacing,
+                            stride):
+        _pm_step_impl(dst, src, shape, dt, kappa, option, spacing, stride)
+
+
+    def _pm_kernel_serial(dst, src, shape, dt, kappa, option, spacing,
+                          stride):
+        _pm_step_impl(dst, src, shape, dt, kappa, option, spacing, stride)
+
+
+    def _curv_kernel_parallel(dst, src, shape, dt, kappa, option, spacing,
+                              stride):
+        _curv_step_impl(dst, src, shape, dt, kappa, option, spacing,
+                        stride)
+
+
+    def _curv_kernel_serial(dst, src, shape, dt, kappa, option, spacing,
+                            stride):
+        _curv_step_impl(dst, src, shape, dt, kappa, option, spacing,
+                        stride)
+
+
+    # Two distinct Python functions per kernel, not a simple `parallel`
+    # flag passed to njit(): the numba cache index key does not contain
+    # the compile options, and the function name is what keeps them
+    # apart (same pattern as pymiam.local_orientations).
+    _pm_parallel = njit(parallel=True, cache=True, fastmath=False,
+                        nogil=True)(_pm_kernel_parallel)
+    _pm_serial = njit(parallel=False, cache=True, fastmath=False,
+                      nogil=True)(_pm_kernel_serial)
+    _curv_parallel = njit(parallel=True, cache=True, fastmath=False,
+                          nogil=True)(_curv_kernel_parallel)
+    _curv_serial = njit(parallel=False, cache=True, fastmath=False,
+                        nogil=True)(_curv_kernel_serial)
+
+    del _pm_kernel_parallel, _pm_kernel_serial
+    del _curv_kernel_parallel, _curv_kernel_serial
+
+
+def anisotropic_diffusion(img, dt=0.0625, it=10, conductance=2,
+                          mode="gradient", option=1, voxelspacing=None,
+                          parallel=True):
+    """Edge-preserving anisotropic diffusion, 2-D and 3-D (any
+    dimensionality), without SimpleITK.
+
+    Two PDEs are available. Both are discretized with a Jacobi pass
+    (the update of every voxel reads a frozen snapshot of the
+    previous iteration), so the result does not depend on the
+    traversal order and `parallel=True` is bit-identical to
+    `parallel=False`.
+
+    Parameters
+    ----------
+    img : array_like
+        Input image, any dimensionality (2-D and 3-D are the
+        supported cases). Cast to float64 for the computation; the
+        output has the dtype of `img`. The input is never modified.
+    dt : float
+        Time step. For stability pick `dt <= 0.25` in 2-D and
+        `dt <= 1/6` in 3-D; the default 0.0625 is safe in every
+        configuration.
+    it : int
+        Number of iterations.
+    conductance : float
+        Conduction coefficient kappa. It controls conduction as a
+        function of the gradient: a low value lets small intensity
+        gradients block conduction (steep edges are preserved), a
+        large value reduces the influence of the gradients.
+    mode : {"gradient", "curvature"}
+        "gradient": Perona-Malik diffusion -- the flux through the
+        face between two voxels is c(delta) * delta, which favours
+        high contrast edges (option 1) or wide regions (option 2).
+        "curvature": mean-curvature motion with a conductance
+        factor -- the image is smoothed along the level lines,
+        which preserves straight edges and corners better.
+    option : {1, 2, 3}
+        Conduction function c(x), x = delta / kappa (gradient
+        mode) or x = |grad I| / kappa (curvature mode):
+        1: exp(-x^2)          (Perona and Malik, 1990, eq. 1)
+        2: 1 / (1 + x^2)      (Perona and Malik, 1990, eq. 2)
+        3: Tukey's biweight with cutoff kappa * sqrt(2) (Black et
+           al., 1998), exactly zero beyond the cutoff and
+           therefore stopping the diffusion automatically.
+    voxelspacing : tuple of floats
+        Distance between adjacent voxels along each axis
+        (default: 1.0 in every direction).
+    parallel : bool
+        Run the kernel with `prange` (default) or serially.
+
+    Returns
+    -------
+    ndarray
+        Diffused image, same shape and dtype as `img`.
+
+    Notes
+    -----
+    Requires numba, an optional dependency of pymiam
+    (`pip install numba`, or `pip install pymiam[kernels]`).
+
+    References
+    ----------
+    .. [1] P. Perona and J. Malik. Scale-space and edge detection
+       using anisotropic diffusion. IEEE Transactions on Pattern
+       Analysis and Machine Intelligence, 12(7):629-639, 1990.
+    .. [2] M.J. Black, G. Sapiro, D. Marimont, D. Heeger. Robust
+       anisotropic diffusion. IEEE Transactions on Image Processing,
+       7(3):421-432, 1998.
+    """
+    if njit is None:
+        raise ImportError(
+            "anisotropic_diffusion requires numba, an optional "
+            "dependency of pymiam: pip install numba "
+            "(or: pip install pymiam[kernels])")
+
+    img = np.asarray(img)
+    if img.ndim < 1:
+        raise ValueError("img must be at least 1-dimensional")
+
+    if mode not in ("gradient", "curvature"):
+        raise ValueError(
+            "unknown mode: {0!r} (expected: {1})".format(
+                mode, ["curvature", "gradient"]))
+    if option not in (_PM_EXP, _PM_INV, _PM_TUKEY):
+        raise ValueError(
+            "unknown option: {0!r} (expected: {1})".format(
+                option, [1, 2, 3]))
+    if not it >= 0:
+        raise ValueError("it must be >= 0 (got: {0})".format(it))
+    if not dt > 0:
+        raise ValueError("dt must be > 0 (got: {0})".format(dt))
+    if not conductance > 0:
+        raise ValueError(
+            "conductance must be > 0 (got: {0})".format(conductance))
+
+    if voxelspacing is None:
+        spacing = np.ones(img.ndim, dtype=np.float64)
     else:
-        img=sitk.GetArrayFromImage(sitk.GradientAnisotropicDiffusion(itk_img,timeStep=dt,numberOfIterations=it,conductanceParameter=conductance))
+        spacing = np.asarray(voxelspacing, dtype=np.float64)
+        if spacing.shape != (img.ndim,):
+            raise ValueError(
+                "voxelspacing must have one entry per axis "
+                "(got: {0!r})".format(voxelspacing))
+        if not np.all(spacing > 0):
+            raise ValueError(
+                "voxelspacing entries must be > 0 (got: {0!r})".format(
+                    voxelspacing))
 
-    return img.astype(data_type)
+    # per-axis sizes and flat-index strides of the C-order array:
+    # the neighbour at +/- 1 along axis `ax` sits at flat +/- stride[ax]
+    shape = np.asarray(img.shape, dtype=np.int64)
+    stride = np.ones(img.ndim, dtype=np.int64)
+    for ax in range(img.ndim - 2, -1, -1):
+        stride[ax] = stride[ax + 1] * img.shape[ax + 1]
+
+    # the kernels walk the image with flat indices, so they are handed
+    # 1-D C-order views of the double buffer (reshape is a view here:
+    # the working copy is forced to C order)
+    work = np.array(img, dtype=np.float64, copy=True, order="C")
+    buffer = np.empty_like(work)
+
+    if mode == "gradient":
+        step = _pm_parallel if parallel else _pm_serial
+    else:
+        step = _curv_parallel if parallel else _curv_serial
+
+    for _ in range(int(it)):
+        step(buffer.reshape(-1), work.reshape(-1), shape,
+             float(dt), float(conductance), option, spacing, stride)
+        work, buffer = buffer, work
+
+    return work.astype(img.dtype)
+
 
 # def regmin(f,h=1,connectivity="chessboard"):
 
@@ -83,6 +424,7 @@ def anisotropic_diffusion(img,dt=0.0625,it=10,conductance=2,mode="gradient"):
 #     """Returns image of regional maxima or h-domes if h>1
 #     Connectivity is implied by the chosen structuring element
 #     """
+
 #     if h<1:
 #             print ("h must be >=1 ! I have set it to 1 to avoid problems...")
 #             h=1
@@ -169,8 +511,8 @@ def area_opening(im,n=1,connectivity='chessboard'):
     elif connectivity=="taxicab":
             se=nd.generate_binary_structure(im.ndim,1)
     else:
-            print ("regmax Error : unauthorized value for connectivity - set to default value (chessboard)")
-            se=nd.generate_binary_structure(im.ndim,im.ndim)
+        print ("regmax Error : unauthorized value for connectivity - set to default value (chessboard)")
+        se=nd.generate_binary_structure(im.ndim,im.ndim)
 
     labels,nlab=nd.measurements.label(im,structure=se)
     vol=nd.measurements.sum(im,labels=labels,index=range(0,nlab+1))
@@ -187,8 +529,8 @@ def fill_holes(im,connectivity='chessboard'):
     elif connectivity=="taxicab":
             se=nd.generate_binary_structure(im.ndim,1)
     else:
-            print ("fill holes Error : unauthorized value for connectivity - set to default value (chessboard)")
-            se=nd.generate_binary_structure(im.ndim,im.ndim)
+        print ("fill holes Error : unauthorized value for connectivity - set to default value (chessboard)")
+        se=nd.generate_binary_structure(im.ndim,im.ndim)
 
     i=np.where(im,0,1).astype(np.uint8)
     i=nd.binary_fill_holes(i,structure=se)
@@ -229,12 +571,12 @@ def _infrec(im, marker,connectivity="chessboard"):
     output: reconstruted image
     """
     if connectivity=="chessboard":
-        se=nd.generate_binary_structure(im.ndim,im.ndim)
+        se=nd.generate_binary_structure(im.ndim, im.ndim)
     elif connectivity=="taxicab":
-        se=nd.generate_binary_structure(im.ndim,1)
+        se=nd.generate_binary_structure(im.ndim, 1)
     else:
         print ("infrec Error: unauthorized value for connectivity - set to default value (chessboard)")
-        se=nd.generate_binary_structure(im.ndim,im.ndim)
+        se=nd.generate_binary_structure(im.ndim, im.ndim)
 
     temp=np.zeros_like(marker)
 
@@ -253,12 +595,12 @@ def _suprec(im, marker, connectivity="chessboard"):
 
     """
     if connectivity=="chessboard":
-        se=nd.generate_binary_structure(im.ndim,im.ndim)
+        se=nd.generate_binary_structure(im.ndim, im.ndim)
     elif connectivity=="taxicab":
-        se=nd.generate_binary_structure(im.ndim,1)
+        se=nd.generate_binary_structure(im.ndim, 1)
     else:
         print ("suprec Error: unauthorized value for connectivity - set to default value (chessboard)")
-        se=nd.generate_binary_structure(im.ndim,im.ndim)
+        se=nd.generate_binary_structure(im.ndim, im.ndim)
 
     temp=np.zeros_like(marker)
 
