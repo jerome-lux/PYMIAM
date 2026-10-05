@@ -3,8 +3,8 @@
 
 This file is deliberately independent of ``pymiam``: it installs a *fake*
 ``local_orientation_field`` into ``sys.modules`` for the duration of a few
-tests, so the comparison machinery can be exercised today -- before, during and
-after the port -- without ever emulating the port itself.
+tests, so the comparison machinery can be exercised without ever emulating
+the module itself.
 
 The questions it answers
 ------------------------
@@ -14,7 +14,7 @@ The questions it answers
    * the eigenvector **sign**, which ``np.linalg.eig`` does not fix;
    * the **float32** quantisation of the goldens.
 3. Would the naive ``np.allclose(x, x_golden)`` have produced a false alarm on
-   a perfectly faithful port?  (yes -- demonstrated)
+   a perfectly faithful computation?  (yes -- demonstrated)
 
 This is a *mechanics* test.  The real golden regression lives in
 ``test_regression_golden.py`` and depends on the true module.
@@ -38,7 +38,7 @@ pytestmark = [pytest.mark.regression]
 
 
 def make_synthetic_case(n=12, seed=20261004):
-    """A small, fully synthetic object + the field a perfect port would return.
+    """A small, fully synthetic object + the field a perfect run would return.
 
     Returns ``(img, vec, scalar)`` with ``vec`` of shape ``(3, n, n, n)``.
     """
@@ -72,11 +72,10 @@ def install_fake_module(monkeypatch, transform):
     img, vec, scalar = make_synthetic_case()
 
     def fake_local_orientation_field(img_, list_of_coords=None, rank=2,
-                                     radius="length", n_dir=2, smooth=False,
-                                     smoothsize=1, smooth_radius_mode="no",
-                                     parallel=True):
-        assert radius == "length" and rank == 2 and n_dir == 2
-        assert smooth is False and smooth_radius_mode == "no"
+                                     mode="length", n_dir=2, smooth=False,
+                                     smoothsize=1, parallel=True):
+        assert mode == "length" and rank == 2 and n_dir == 2
+        assert smooth is False
         x = vec[0].copy()
         y = vec[1].copy()
         z = vec[2].copy()
@@ -151,7 +150,7 @@ def test_scalar_drift_is_detected(monkeypatch, factor, expect_bad):
     cmp_ = _compare_with(
         lambda x, y, z, s, img: (x, y, z, s * factor), monkeypatch)
     assert cmp_.ok is (not expect_bad), (
-        "facteur %g : attendu ok=%s, obtenu max_rel=%.3e n_bad=%d"
+        "factor %g: expected ok=%s, got max_rel=%.3e n_bad=%d"
         % (factor, not expect_bad, cmp_.scalar.max_rel, cmp_.scalar.n_bad))
     if expect_bad:
         assert cmp_.scalar.n_bad > 0
@@ -164,8 +163,8 @@ def test_a_drift_of_exactly_rtol_is_absorbed_by_atol(monkeypatch):
         lambda x, y, z, s, img: (x, y, z, s * (1.0 + harness.RTOL)), monkeypatch)
     assert cmp_.scalar.max_rel == pytest.approx(harness.RTOL, rel=1e-6)
     assert cmp_.scalar.n_bad == 0, (
-        "un ecart relatif exactement egale a rtol est sous atol+rtol*|e| : "
-        "c'est arithmetique, pas une faiblesse -- voir le test parametrique")
+        "a relative gap exactly equal to rtol is under atol+rtol*|e|: that is "
+        "arithmetic, not a weakness -- see the parametrised test")
 
 
 def test_float32_quantisation_of_the_golden_is_tolerated(monkeypatch):
@@ -202,7 +201,7 @@ def test_rotated_vector_is_detected(monkeypatch, angle_deg, expect_bad):
 
     cmp_ = _compare_with(rot, monkeypatch)
     assert cmp_.ok is (not expect_bad), (
-        "rotation de %g deg : |cos| = %.9f, seuil = %.3f"
+        "rotation of %g deg: |cos| = %.9f, threshold = %.3f"
         % (angle_deg, cmp_.vector.min_cos, harness.DEFAULT_MIN_COS))
     # For a rotation of angle t about z, v.(Rv) = cos t (x^2+y^2) + z^2, so the
     # per-voxel |cos| is cos t *attained* only where z = 0 and is strictly
@@ -211,14 +210,15 @@ def test_rotated_vector_is_detected(monkeypatch, angle_deg, expect_bad):
     # compared to cos t to 1e-6.
     lo = float(np.cos(th)) - 1e-12
     assert lo <= cmp_.vector.min_cos <= 1.0 + 1e-12, (
-        "|cos| = %.12f hors de [cos(%g deg), 1]" % (cmp_.vector.min_cos, angle_deg))
+        "|cos| = %.12f outside [cos(%g deg), 1]"
+        % (cmp_.vector.min_cos, angle_deg))
     if expect_bad:
         # Only the voxels whose vector is close to the rotation plane are
         # flagged: |cos| = cos t + (1 - cos t) z^2, so a voxel with |z| ~ 1
         # keeps |cos| ~ 1 whatever the angle.  Partial detection is the
         # correct behaviour of a per-voxel screen, not a weakness.
         assert cmp_.vector.n_bad > 0, (
-            "rotation de %g deg : aucun voxel sous le seuil" % angle_deg)
+            "rotation of %g deg: no voxel below the threshold" % angle_deg)
         assert cmp_.vector.n_bad < cmp_.vector.n or angle_deg >= 45.0
     else:
         assert cmp_.vector.n_bad == 0
@@ -249,7 +249,8 @@ def test_a_pure_rescaling_of_the_vectors_is_not_a_drift(monkeypatch):
     cmp_ = _compare_with(
         lambda x, y, z, s, img: (x * 1.02, y * 1.02, z * 1.02, s * 1.02),
         monkeypatch)
-    assert cmp_.vector.ok, "un facteur d'echelle global ne change pas la direction"
+    assert cmp_.vector.ok, ("a uniform scale factor does not change the "
+                            "direction")
     assert cmp_.vector.min_cos == pytest.approx(1.0, abs=1e-12)
     assert not cmp_.scalar.ok, "mais le scalaire, si, doit etre vu"
 
@@ -277,8 +278,8 @@ def test_background_leak_is_detected(monkeypatch):
 
     cmp_ = _compare_with(leak, monkeypatch)
     assert cmp_.ok, (
-        "attendu : la comparaison masquee ne voit pas une fuite de 1e-9 dans "
-        "le fond, puisque le fond n'est pas compare")
+        "as expected: the masked comparison cannot see a 1e-9 leak in the "
+        "background, since the background is not compared")
 
     # ... and the contract, checked on a clean implementation
     img, _, _ = make_synthetic_case()
@@ -286,7 +287,8 @@ def test_background_leak_is_detected(monkeypatch):
     x, y, z, s = _get_fake()(img)
     for name, field in (("x", x), ("y", y), ("z", z)):
         assert np.all(field[img == 0] == 0.0), (
-            "%s doit rester exactement nul sur le fond (docs/API.md §2)" % name)
+            "%s must stay exactly zero on the background (docs/API.md §2)"
+            % name)
     assert np.all(s[img == 0] == 0.0)
 
 
@@ -316,11 +318,11 @@ def test_a_null_golden_vector_is_skipped_not_scored(monkeypatch):
 
 
 def test_sign_flip_is_tolerated_but_componentwise_allclose_is_not(monkeypatch):
-    """A faithful port may return the opposite sign. The harness must accept it.
+    """A faithful computation may return the opposite sign; it must be accepted.
 
     ``np.linalg.eig`` fixes neither the sign nor the ordering of the
-    eigenvectors, so a golden comparison on x/y/z would report a perfect port
-    as broken.  This test is the guard rail for that rule.
+    eigenvectors, so a golden comparison on x/y/z would report a perfect run as
+    broken.  This test is the guard rail for that rule.
     """
     img, vec, scalar = make_synthetic_case()
 
@@ -328,7 +330,7 @@ def test_sign_flip_is_tolerated_but_componentwise_allclose_is_not(monkeypatch):
     cmp_ = harness.compare_field(flipped[0], flipped[1], flipped[2],
                                  scalar, vec, scalar,
                                  mask=harness.object_mask(img))
-    assert cmp_.ok, "un simple signe ne doit jamais faire echouer le harnais"
+    assert cmp_.ok, "a mere sign must never fail the harness"
     assert cmp_.vector.min_cos == pytest.approx(1.0, abs=1e-12)
 
     # ... while the naive approach fails on exactly the same data
@@ -374,18 +376,14 @@ def test_probe_reports_the_fake_module_as_available(monkeypatch):
 
 def test_probe_distinguishes_package_from_submodule(monkeypatch):
     """A missing sub-module and an unimportable package are different states."""
-    monkeypatch.setitem(sys.modules, "pymiam.local_orientations", None)
     for path in harness.CANDIDATE_MODULE_PATHS:
-        if path.endswith("TODOconvert_from27_to_3.local_orientations"):
-            continue
         monkeypatch.setitem(sys.modules, path, None)
     status = harness.probe_local_orientation_field()
-    # depending on where the port currently lives, we must get either
-    # "ok" (the TODO path still exists) or "submodule_missing" -- never
-    # "package_unimportable", because the package itself is fine
-    assert status.state in ("ok", "submodule_missing"), status.skip_reason()
-    if status.state == "submodule_missing":
-        assert "n'existe" in status.reason
+    # every candidate path is hidden, so the probe must report the module as
+    # missing -- never "package_unimportable", because the package itself is
+    # fine
+    assert status.state == "submodule_missing", status.skip_reason()
+    assert "does not exist" in status.reason
 
 
 def test_probe_reports_package_unimportable(monkeypatch):
@@ -393,10 +391,9 @@ def test_probe_reports_package_unimportable(monkeypatch):
 
     Mechanism note: ``pymiam/__init__.py`` imports its sub-modules with
     ``importlib.import_module``, **not** with ``import``.  Patching
-    ``builtins.__import__`` is therefore a complete no-op here, and the missing
-    ``cupy`` case is *not* reachable any more -- the package now degrades to a
-    ``RuntimeWarning``.  Both facts are asserted below instead of being papered
-    over.
+    ``builtins.__import__`` is therefore a complete no-op here, and a missing
+    optional dependency degrades to a ``RuntimeWarning``.  Both facts are
+    asserted below instead of being papered over.
     """
     import importlib
 
@@ -406,7 +403,7 @@ def test_probe_reports_package_unimportable(monkeypatch):
 
     def fake_import_module(name, package=None):
         if name == "pymiam":
-            raise RuntimeError("pymiam/__init__.py est casse")
+            raise RuntimeError("pymiam/__init__.py is broken")
         return real_import_module(name, package)
 
     monkeypatch.setattr(importlib, "import_module", fake_import_module)
@@ -417,16 +414,16 @@ def test_probe_reports_package_unimportable(monkeypatch):
     status = harness.probe_local_orientation_field()
     assert status.state == "package_unimportable", status.skip_reason()
     assert "pymiam/__init__.py" in status.reason
-    assert "probleme d'import de paquet" in status.reason
+    assert "package import problem" in status.reason
 
 
 def test_a_missing_optional_dependency_no_longer_breaks_the_package(monkeypatch):
     """``pymiam/__init__.py`` catches ``ImportError`` per sub-module.
 
-    So a missing ``cupy`` degrades to a ``RuntimeWarning`` and the probe still
-    answers ``ok``.  Asserting it keeps the previous test honest: it is no
-    longer possible to reach ``package_unimportable`` through ``cupy``, and a
-    future tightening of ``__init__`` must be accompanied by a test change.
+    So a missing optional dependency degrades to a ``RuntimeWarning`` and the
+    probe still answers ``ok``.  Asserting it keeps the previous test honest:
+    ``package_unimportable`` is not reachable that way any more, and a future
+    tightening of ``__init__`` must be accompanied by a test change.
     """
     import importlib
 
@@ -451,10 +448,10 @@ def test_a_missing_optional_dependency_no_longer_breaks_the_package(monkeypatch)
 
 
 def test_patching_builtins_import_cannot_reach_pymiam_submodules(monkeypatch):
-    """The historical cupy scenario is a no-op on the current ``__init__``.
+    """The missing-dependency scenario is a no-op on the current ``__init__``.
 
-    Documented as a fact, so nobody re-introduces the old fake and concludes
-    the probe is broken.
+    Documented as a fact, so nobody re-introduces a fake import hook and
+    concludes the probe is broken.
     """
     import importlib
 
@@ -472,14 +469,15 @@ def test_patching_builtins_import_cannot_reach_pymiam_submodules(monkeypatch):
             monkeypatch.delitem(sys.modules, mod, raising=False)
     # The point of the test: the fake is NEVER consulted, because
     # `pymiam/__init__.py` uses `importlib.import_module`.  So `pymiam` imports
-    # cleanly and no cupy warning is produced -- the historical scenario is
-    # simply unreachable now.
+    # cleanly and no dependency warning is produced -- that scenario is simply
+    # unreachable now.
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         importlib.import_module("pymiam")
     assert not [w for w in caught
-                if issubclass(w.category, RuntimeWarning) and "cupy" in str(w.message)], (
-        "le fake de __import__ n'aurait pas du etre neutralise : %r"
+                if issubclass(w.category, RuntimeWarning)
+                and "cupy" in str(w.message)], (
+        "the __import__ fake should have been neutralised: %r"
         % [str(w.message) for w in caught])
     assert status_is_ok(harness.probe_local_orientation_field())
 
@@ -499,7 +497,7 @@ def test_probe_reports_symbol_missing(monkeypatch):
         pass
     status = harness.probe_local_orientation_field()
     assert status.state == "symbol_missing", status.skip_reason()
-    assert "n'exporte pas" in status.reason
+    assert "does not export" in status.reason
 
 
 def test_real_probe_state_is_one_of_the_known_states():

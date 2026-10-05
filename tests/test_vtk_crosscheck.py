@@ -4,9 +4,9 @@
 Why this file exists
 --------------------
 ``tests/vtk_reader.py`` encodes three conventions that are **not** written
-anywhere in the reference pipeline, because the Python-2 code that produced
-the goldens called ``pymtools.io.numpy_to_vtk`` / ``numpy_vector_field_to_vtk``,
-and those wrappers are gone:
+anywhere in the reference pipeline, because the goldens were written by
+``pymtools.io.numpy_to_vtk`` / ``numpy_vector_field_to_vtk`` and those
+wrappers are gone:
 
 1. the payload is **big endian** (legacy VTK binary always is);
 2. the payload is in **Fortran order** of the original numpy array;
@@ -73,12 +73,12 @@ def _vtk_read(path):
     if vectors is not None:
         arr = ns.vtk_to_numpy(vectors)                 # (npoints, 3) -- interleaved
         assert arr.shape == (dims[0] * dims[1] * dims[2], 3), (
-            "vtk rend VECTORS en (npoints, 3) -- entrelace par point ; "
-            "recu %r" % (arr.shape,)
+            "vtk returns VECTORS as (npoints, 3) -- interleaved per point; "
+            "got %r" % (arr.shape,)
         )
         return "vectors", arr.reshape(dims + (3,), order="F")
 
-    raise AssertionError("ni SCALARS ni VECTORS dans %s" % path)
+    raise AssertionError("neither SCALARS nor VECTORS in %s" % path)
 
 
 @pytest.mark.parametrize("name", FILES)
@@ -90,7 +90,7 @@ def test_vtk_agrees_with_our_reader_on_every_golden(data_dir, name):
 
     expected_kind = {"color_scalars": "scalars"}.get(h.kind, h.kind)
     assert kind == expected_kind, (
-        "%s : vtk lit %r, notre lecteur %r" % (name, kind, h.kind))
+        "%s: vtk reads %r, our reader %r" % (name, kind, h.kind))
 
     mine = VR.read_vtk(path, dtype=None)
     if kind == "vectors":
@@ -101,11 +101,11 @@ def test_vtk_agrees_with_our_reader_on_every_golden(data_dir, name):
         ref = ref.astype(mine.dtype.newbyteorder("="), copy=False)
 
     assert mine.shape == ref.shape, (
-        "%s : formes differentes, notre lecteur %r, vtk %r"
+        "%s: different shapes, our reader %r, vtk %r"
         % (name, mine.shape, ref.shape))
     assert np.array_equal(mine, ref), (
-        "%s : notre lecteur et vtk different sur %d/%d valeurs -- c'est soit "
-        "l'endianness, soit l'ordre Fortran, soit l'entrelacement des VECTORS"
+        "%s: our reader and vtk differ on %d/%d values -- that is either the "
+        "endianness, the Fortran order, or the VECTORS interleaving"
         % (name, int((mine != ref).sum()), mine.size))
 
 
@@ -130,7 +130,7 @@ def test_vtk_and_our_reader_agree_on_the_physical_facts(data_dir):
     assert int(nz.sum()) == 78721
     void = np.argwhere(obj & ~nz)
     assert void.tolist() == [[0, 17, 64]], (
-        "le voxel sans valeur a bouge : %r" % (void.tolist(),))
+        "the valueless voxel moved: %r" % (void.tolist(),))
     assert float(np.abs(norms[nz] - 1.0).max()) < 1e-6, (
-        "vtk dit que les VECTORS non nuls ne sont pas unitaires : le golden "
-        "serait mal lu par *les deux* lecteurs")
+        "vtk says the non-null VECTORS are not unit vectors: the golden would "
+        "be mis-read by *both* readers")

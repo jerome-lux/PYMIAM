@@ -12,7 +12,7 @@ Responsibilities
 The import status is a fixture rather than a bare ``importorskip`` precisely
 because a silent skip hides a real error behind a misleading green run: the
 reason string names the failing frame inside ``pymiam`` and distinguishes
-"the package does not import" from "the module is not ported yet".
+"the package does not import" from "the module does not exist yet".
 """
 
 import os
@@ -47,10 +47,10 @@ def data_dir():
         "VEC-R2-SMOOTHED-FILLED-PM5S-Etat0-100x100x100.vtk",
     )
     if not os.path.isdir(DATA):
-        pytest.skip("tests/data absent: les goldens py2 n'ont pas ete copies")
+        pytest.skip("tests/data absent: the reference goldens were not copied")
     missing = [f for f in required if not os.path.isfile(os.path.join(DATA, f))]
     if missing:
-        pytest.skip("goldens manquants dans tests/data: %s" % ", ".join(missing))
+        pytest.skip("missing goldens in tests/data: %s" % ", ".join(missing))
     return DATA
 
 
@@ -60,7 +60,7 @@ def sha256sums_path():
 
 
 # --------------------------------------------------------------------------
-# diagnostic availability of the ported module
+# diagnostic availability of the module
 # --------------------------------------------------------------------------
 
 
@@ -78,18 +78,17 @@ def lof_status():
 
 @pytest.fixture(scope="session")
 def local_orientation_field(lof_status):
-    """The ported ``local_orientation_field``, or a **reasoned** skip.
+    """The module's ``local_orientation_field``, or a **reasoned** skip.
 
     Skip reasons produced here (one line each):
 
-    * ``package_unimportable: le paquet `pymiam` ne s'importe pas (...) ->
+    * ``package_unimportable: the `pymiam` package itself does not import (...) ->
       pymiam/analysis.py:31 (...)`` -- a package-level import problem, nothing
-      to do with the port;
-    * ``submodule_missing: le paquet `pymiam` s'importe mais aucun sous-module
-      parmi 'pymiam.local_orientations',
-      'pymiam.TODOconvert_from27_to_3.local_orientations' n'existe`` -- the
-      module is not there (or not ported) yet;
-    * ``symbol_missing: `...` s'importe mais n'exporte pas
+      to do with local_orientations;
+    * ``submodule_missing: the `pymiam` package imports but the sub-module does
+      not exist among 'pymiam.local_orientations'`` -- the module is not there
+      (or not ported) yet;
+    * ``symbol_missing: `...` imports but does not export
       `local_orientation_field```.
     """
     if not lof_status.ok:

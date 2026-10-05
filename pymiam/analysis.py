@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 #
-#       sans titre.py
+#       untitled.py
 #
 #       Copyright 2011 jlux <jlux@tohubohus>
 #
@@ -19,8 +19,6 @@
 #       Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston,
 #       MA 02110-1301, USA.
 
-from __future__ import division
-
 import numpy as np
 import scipy.ndimage as nd
 import skimage.morphology as skmorph
@@ -28,26 +26,27 @@ from skimage.util import apply_parallel
 from . import io
 import os
 
-# cupy est une dependance optionnelle (`pip install pymiam[gpu]`). L'import est
-# fait dans `_import_cupy()`, appele par `granulo_cupy`, et pas au niveau
-# module : `pymiam/__init__.py` fait `import *` sur ce module, donc un import
-# au niveau module faisait tomber le package entier sur une machine sans GPU.
+# cupy is an optional dependency (`pip install pymiam[gpu]`). The
+# import happens in `_import_cupy()`, called by `granulo_cupy`,
+# and not at module level: `pymiam/__init__.py` does `import *`
+# on this module, so a module-level import would bring down the
+# whole package on a machine without GPU.
 
 
 def _import_cupy():
-    """Importe cupy et ses outils morphologiques a la demande.
+    """Import cupy and its morphological tools on demand.
 
-    Retourne (cp, binary_erosion, binary_dilation). Leve un `ImportError` au
-    message explicite si cupy est absent -- uniquement au moment de l'appel,
-    jamais a l'import du module.
+    Returns (cp, binary_erosion, binary_dilation). Raises an
+    `ImportError` with an explicit message if cupy is absent --
+    only at call time, never at module import.
     """
     try:
         import cupy as cp
         from cupyx.scipy.ndimage import binary_erosion, binary_dilation
     except ImportError as exc:
         raise ImportError(
-            "cupy requis pour cette fonction : installez-le avec "
-            "`pip install pymiam[gpu]` (cupy est absent : %s)." % exc
+            "cupy is required for this function: install it with "
+            "`pip install pymiam[gpu]` (cupy is absent: %s)." % exc
         ) from exc
     return cp, binary_erosion, binary_dilation
 
@@ -55,30 +54,32 @@ def _import_cupy():
 def granulo_cupy(
     image, output=None, selem="ball", maxit=-1, invert=False, normalize=True, border_value=1, return_img=False
 ):
-    """Calcule la granulométrie par ouverture d'une image 3D binaire sur GPU.
+    """Compute the granulometry by opening of a 3-D binary image
+    on GPU.
 
     Parameters:
     -----------
     image : np.ndarray
-        Image binaire 3D d'entrée (CPU).
+        3-D binary input image (CPU).
     output : str, optional
-        Chemin du fichier CSV de sortie.
+        Path of the output CSV file.
     selem : str
-        Type d'élément structurant ('ball', 'cube', 'oct').
+        Type of structuring element ('ball', 'cube', 'oct').
     maxit : int
-        Nombre maximal d'itérations.
+        Maximum number of iterations.
     invert : bool
-        Si True, inverse les phases (0 et 1).
+        If True, invert the phases (0 and 1).
     normalize : bool
-        Si True, normalise par les pixels supprimés, sinon par les pixels initiaux.
+        If True, normalize by the deleted pixels, else by the
+        initial pixels.
     border_value : int
-        Valeur de gestion des bords pour la morphologie.
+        Border value for the morphology.
     """
     import csv
 
     cp, binary_erosion, binary_dilation = _import_cupy()
 
-    # Transfert initial sur le GPU et inversion si nécessaire
+    # Initial transfer to the GPU and inversion if needed
     img_gpu = cp.array(image, dtype=cp.uint8)
     if invert:
         img_gpu = (img_gpu + 1) % 2
@@ -95,7 +96,8 @@ def granulo_cupy(
     if maxit < 0:
         maxit = max(im_dims) // 2
 
-    # Sélection de l'élément structurant (généré sur CPU puis envoyé sur GPU)
+    # Selection of the structuring element (generated on CPU then
+    # sent to GPU)
     se_func = {
         "ball": skmorph.ball,
         "cube": skmorph.cube,
@@ -104,7 +106,7 @@ def granulo_cupy(
 
     print(f"Total pixels: {nini} - Dimensions: {im_dims}")
 
-    # Préparation du fichier CSV
+    # Preparation of the CSV file
     writer = None
     outputfile = None
     if output:
@@ -120,16 +122,16 @@ def granulo_cupy(
         x = binary_erosion(x, structure=structure, iterations=iterations, border_value=0)
         return x
 
-    # Boucle morphologique sur GPU
+    # Morphological loop on GPU
     while npix > 0 and i < maxit:
         i += 1
         print(f"Iteration {i:3d}: ", end="")
 
-        # Génération de l'élément structurant et copie VRAM
+        # Generation of the structuring element and VRAM copy
         se_cpu = se_func(i) if selem == "ball" else se_func(1 if selem == "oct" else 3)
         se_gpu = cp.array(se_cpu, dtype=cp.uint8)
 
-        # Ouverture morphologique parallélisée
+        # Parallelized morphological opening
         if selem == "ball":
             opened_gpu = binary_opening(img_gpu, structure=se_gpu, iterations=1, border_value=border_value)
         else:
@@ -143,19 +145,19 @@ def granulo_cupy(
         print(f"{deleted:10.0f} pixels deleted, {npixtemp:10.0f} left")
         npix = npixtemp
 
-    # Calcul des statistiques (rapatriement des scalaires légers sur CPU)
+    # Statistics (light scalars brought back to CPU)
     vol = np.array(vol)
     diameters = np.array(diameters)
 
     if len(vol) == 0 or vol.sum() == 0:
-        print("Aucun pixel n'a été supprimé. Vérifiez vos seuils ou votre taille d'image.")
+        print("No pixel was deleted. Check your thresholds or your image size.")
         return [], []
 
     prob = vol / vol.sum() if normalize else vol / nini
     avg = np.average(diameters, weights=prob)
     stdev = np.sqrt(np.average((diameters - avg) ** 2, weights=prob))
 
-    # Écriture finale
+    # Final write
     if writer:
         for idx, size in enumerate(diameters):
             writer.writerow([size, vol[idx], prob[idx], prob[: idx + 1].sum()])
@@ -200,8 +202,6 @@ def granulo(
     diameters = []
     i = 0
     im_dims = image.shape
-    # np.product a ete supprime par numpy 2 (c'etait un alias de np.prod,
-    # meme implementation, resultat identique au bit).
     im_vol = np.prod(im_dims)
 
     se = {"ball": skmorph.ball, "cube": skmorph.cube, "oct": skmorph.octahedron}.get(selem, skmorph.ball)
@@ -240,7 +240,7 @@ def granulo(
     while npix > 0 and i < maxit:
         i += 1
         depth = i + 1
-        print("itération {:3d}: ".format(i), end="")
+        print("iteration {:3d}: ".format(i), end="")
         if selem == "ball":
             if i <= maxsesize:
                 if parallel:
@@ -378,7 +378,7 @@ def granulo(
 
 
 def histogram(array, n=256):
-    """Retourne une visualisation de l'histogramme d'une image array"""
+    """Return a visualization of the histogram of an image array"""
     # histo=nd.measurements.histogram(array,bins=n)
     import matplotlib.pyplot as plt
 
@@ -388,12 +388,13 @@ def histogram(array, n=256):
 
 
 def fraction(array, threshold):
-    """Renvoie la proportion de pixelsd de valeur inférieure à threshold"""
+    """Return the proportion of pixels with value below threshold"""
     return np.where(array < threshold, 1.0, 0.0).sum() / array.size
 
 
 def granulomap1(input, se=None):
-    """Renvoie dans output la carte granulo par ouverture selon l'élément se de l'image input"""
+    """Return in output the granulometry-by-opening map of the input
+    image with the structuring element se"""
 
     i = 0
     if se is None:
@@ -410,8 +411,9 @@ def granulomap1(input, se=None):
 
 
 def granulomap2(extf, se=None):
-    """retourne la reconstruction de l'image à partir de la fonction d'extinction -> égale strictement la fonction granulomap...
-    si se est le même que celui utilisé pour le calcul de la fonction d'extinction"""
+    """Return the reconstruction of the image from the extinction
+    function -- strictly equal to the granulomap... if se is the
+    same as the one used to compute the extinction function"""
 
     if se is None:
         se = nd.generate_binary_structure(extf.ndim, 1).astype(extf.dtype)
@@ -426,8 +428,10 @@ def granulomap2(extf, se=None):
 
 
 def extinction_function(array, se=None):
-    """Renvoie une image avec les centres de boules maximum (labélisés par rang d'obtention)==fonction d'extinction"""
-    print("--- Calcul des centres des boules maximales ---")
+    """Return an image with the centers of the maximal balls
+    (labeled by the iteration at which they are obtained) ==
+    extinction function"""
+    print("--- Computing the centers of the maximal balls ---")
 
     # output=np.zeros(shape=array.shape).astype(array.dtype)
     dim = array.ndim

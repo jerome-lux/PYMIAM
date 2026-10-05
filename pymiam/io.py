@@ -1,73 +1,74 @@
 # -*- coding: utf-8 -*-
-"""Lecture / ecriture unifiee vtk / hdf5 / npy.
+"""Unified vtk / hdf5 / npy read / write.
 
-Remplace le fichier de 2015, dont la moitie des ecrivains etait **morte** :
+Replaces the 2015 file, half of whose writers were **dead**:
 
-* ``vtk_to_png`` faisait ``import scipy.misc`` -- retire de scipy a partir de
-  1.12 (absent de scipy 1.17). L'import etait en outre inutilise : seuls
-  ``vtk`` et ``PIL`` servaient. Le module n'est donc plus importe du tout, la
-  fonction a ete reecrite sur ``PIL`` seul.
-* ``load_raw`` documentait ``np.sctypeDict``, supprime dans numpy 2 ; le corps
-  de la fonction utilisait deja ``np.dtype``, qui reste valide. Seule la
-  docstring etait fausse.
-* ``numpy_to_vtk`` et ``numpy_vector_field_to_vtk`` etaient ecrites avec
-  ``tvtk``, qui n'est pas installe, n'a pas de Wheels pour Windows et n'est plus
-  maintenu. Elles sont reecrites sur ``vtk`` + ``vtk.util.numpy_support`` et
-  renvoient des objets ``vtk.vtkImageData`` la ou elles renvoyaient des objets
-  ``tvtk.StructuredPoints``.
-* ``load_hdf5`` / ``load_ma_from_hdf5`` laissaient le ``h5py.File`` ouvert
-  (fuite de descripteur) et ``load_hdf5`` renvoyait « le premier dataset dans
-  l'ordre des cles », ce qui est silentieusement faux des qu'un fichier en
-  contient deux. Voir ``_h5_dataset_name``.
+* ``vtk_to_png`` did ``import scipy.misc`` -- removed from scipy as of
+  1.12 (absent from scipy 1.17). The import was unused anyway: only
+  ``vtk`` and ``PIL`` were used. The module is therefore not imported
+  at all anymore; the function was rewritten on ``PIL`` alone.
+* ``load_raw`` documented ``np.sctypeDict``, removed in numpy 2; the
+  function body already used ``np.dtype``, which stays valid. Only the
+  docstring was wrong.
+* ``numpy_to_vtk`` and ``numpy_vector_field_to_vtk`` were written with
+  ``tvtk``, which is not installed, has no Windows wheels and is no
+  longer maintained. They are rewritten on ``vtk`` +
+  ``vtk.util.numpy_support`` and return ``vtk.vtkImageData`` objects
+  where they used to return ``tvtk.StructuredPoints`` objects.
+* ``load_hdf5`` / ``load_ma_from_hdf5`` left the ``h5py.File`` open
+  (descriptor leak) and ``load_hdf5`` returned "the first dataset in
+  key order", which is silently wrong as soon as a file contains two.
+  See ``_h5_dataset_name``.
 
-L'API principale est ``read_image`` / ``write_image`` / ``read_scalar_field`` /
-``read_vector_field`` / ``write_vector_field``, qui dispatchent sur l'extension.
-Les fonctions historiques sont conservees en enveloppes fines : voir la
-section « compatibilite ascendante » de ``docs/API.md``.
+The main API is ``read_image`` / ``write_image`` / ``read_scalar_field`` /
+``read_vector_field`` / ``write_vector_field``, dispatching on the
+extension. The historical functions are kept as thin wrappers: see the
+"backward compatibility" section of ``docs/API.md``.
 
-Le piege d'ordre
-----------------
-VTK stocke **x-fastest** (``p = i + nx*j + nx*ny*k``), numpy stocke
-**z-fastest**. La conversion canonique, utilisee partout dans ce module, est :
+The ordering trap
+-----------------
+VTK stores **x-fastest** (``p = i + nx*j + nx*ny*k``), numpy stores
+**z-fastest**. The canonical conversion, used everywhere in this module,
+is:
 
-    lecture  ->  vtk_to_numpy(arr).reshape(dims[2], dims[1], dims[0]).transpose()
-    ecriture ->  arr.transpose().ravel()
+    read   ->  vtk_to_numpy(arr).reshape(dims[2], dims[1], dims[0]).transpose()
+    write  ->  arr.transpose().ravel()
 
-Un mauvais ordre ne leve rien : on obtient un volume transpose, c'est-a-dire une
-image **plausible mais fausse**. Le test de round-trip
-``write(read(f)) -> read == read(f)`` est donc obligatoire, pas optionnel.
+A wrong order raises nothing: you get a transposed volume, i.e. an image
+that is **plausible but wrong**. The round-trip test
+``write(read(f)) -> read == read(f)`` is therefore mandatory, not optional.
 
-Convention de champ vecteur
----------------------------
-Un champ vecteur est **toujours** stocke sous la forme ``(3, nx, ny, nz)`` :
+Vector field convention
+-----------------------
+A vector field is **always** stored as ``(3, nx, ny, nz)``:
 
-* hdf5 : un seul dataset de forme ``(3, nx, ny, nz)`` ;
-* npy  : un seul tableau de forme ``(3, nx, ny, nz)`` ;
-* vtk  : un ``VECTORS``, donc entrelace ``(x0, y0, z0, x1, y1, z1, ...)``,
-  ce que ``vtk.util.numpy_support`` rend sous forme ``(npoints, 3)``.
+* hdf5: a single dataset of shape ``(3, nx, ny, nz)``;
+* npy: a single array of shape ``(3, nx, ny, nz)``;
+* vtk: a single ``VECTORS``, i.e. interleaved
+  ``(x0, y0, z0, x1, y1, z1, ...)``, which
+  ``vtk.util.numpy_support`` exposes as an ``(npoints, 3)`` array.
 
-Un scalaire est toujours ``(nx, ny, nz)`` (hdf5 / npy) ou un ``SCALARS``
-(vtk). ``read_vector_field`` **n'invente rien** : sur hdf5/npy il exige un
-tableau 4D dont la premiere dimension vaut 3, sur vtk il exige un tableau
-``VECTORS`` a 3 composantes ; toute autre forme leve un ``ValueError`` nommant
-la fonction a utiliser.
+A scalar is always ``(nx, ny, nz)`` (hdf5 / npy) or a ``SCALARS``
+(vtk). ``read_vector_field`` **invents nothing**: on hdf5/npy it
+requires a 4D array whose first axis is 3, on vtk it requires a
+3-component ``VECTORS`` array; anything else raises a ``ValueError``
+naming the function to use.
 
-Fichier d'accompagnement (« sidecar »)
----------------------------------------
-Un fichier de resultat sans les parametres qui l'ont produit n'est pas
+Sidecar file
+------------
+A result file without the parameters that produced it is not
 interpretable. ``write_run_metadata`` / ``read_run_metadata`` /
-``verify_run_metadata`` ecrivent, lisent et recontroient un JSON
-d'accompagnement dont le nom de base est celui de la sortie **sans extension** :
+``verify_run_metadata`` write, read and re-check a companion JSON whose
+base name is the output **without extension**:
 
     SCALAR-R2-toto.vtk  ->  SCALAR-R2-toto.json
     champ.h5            ->  champ.json
 
-Le contenu est fige par ``METADATA_SCHEMA = "pymiam.run/1"`` : environnement
-d'execution, empreinte de l'image d'entree **apres bord**, et parametres
-d'appel. Voir la section « sidecar » plus bas dans ce fichier et `docs/API.md`.
+The content is frozen by ``METADATA_SCHEMA = "pymiam.run/1"``: execution
+environment, fingerprint of the input image **after padding**, and call
+parameters. See the "sidecar" section further down in this file and
+`docs/API.md`.
 """
-
-from __future__ import division
 
 import datetime
 import hashlib
@@ -80,22 +81,23 @@ import sys
 import numpy as np
 
 # ---------------------------------------------------------------------------
-# Dispatch par extension
+# Dispatch by extension
 # ---------------------------------------------------------------------------
 
-#: Extensions acceptees par ``read_image`` / ``write_image`` et consorts.
+#: Extensions accepted by ``read_image`` / ``write_image`` & co.
 SUPPORTED_EXTENSIONS = (".vtk", ".vti", ".h5", ".hdf5", ".npy")
 
-_EXT_VTK = ".vtk"        # structured points legacy binaire
+_EXT_VTK = ".vtk"        # structured points legacy binary
 _EXT_VTI = ".vti"        # XML ImageData
 _EXT_NPY = ".npy"
 _EXT_HDF5 = (".h5", ".hdf5")
 
-#: ``dtype`` numpy -> type VTK. Volontairement **ferme** : `numpy_support
-#: .get_vtk_array_type` mappe silencieusement ``complex128`` sur ``VTK_DOUBLE``
-#: (et ``bool`` / ``float16`` lèvent une ``TypeError`` sans message exploitable).
-#: On refuse donc explicitement ce que VTK ne sait pas representer, plutot que
-#: d'ecrire de la complexite en double.
+#: numpy ``dtype`` -> VTK type. Deliberately **closed**:
+#: ``numpy_support.get_vtk_array_type`` silently maps ``complex128``
+#: onto ``VTK_DOUBLE`` (and ``bool`` / ``float16`` raise a
+#: ``TypeError`` with no usable message). We therefore refuse
+#: explicitly whatever VTK cannot represent, rather than writing
+#: double the complexity.
 _VTK_ARRAY_TYPES = {
     np.dtype(np.uint8): 3,     # VTK_UNSIGNED_CHAR
     np.dtype(np.int8): 15,     # VTK_CHAR
@@ -108,7 +110,7 @@ _VTK_ARRAY_TYPES = {
 }
 
 def _resolve_dtype(arr, dtype):
-    """Caste `arr` si `dtype` est demande. `None` = on ne touche a rien."""
+    """Cast `arr` if `dtype` is requested. `None` = touch nothing."""
     if dtype is None:
         return arr
     dtype = np.dtype(dtype)
@@ -118,43 +120,43 @@ def _resolve_dtype(arr, dtype):
 
 
 def _extension(path):
-    """Extension en minuscules, ou ``ValueError`` listant ce qui est accepte."""
+    """Lowercase extension, or ``ValueError`` listing what is accepted."""
     ext = os.path.splitext(os.fspath(path))[1].lower()
     if ext not in SUPPORTED_EXTENSIONS:
         raise ValueError(
-            "extension de fichier non reconnue : {0!r} (fichier {1!r}). "
-            "Extensions acceptees : {2}".format(
+            "unrecognized file extension: {0!r} (file {1!r}). "
+            "Accepted extensions: {2}".format(
                 ext, os.fspath(path), ", ".join(SUPPORTED_EXTENSIONS))
         )
     return ext
 
 
 def _is_hdf5(path):
-    """Vrai si le chemin se termine par une extension hdf5."""
+    """True if the path ends with an hdf5 extension."""
     return os.path.splitext(os.fspath(path))[1].lower() in _EXT_HDF5
 
 
 # ---------------------------------------------------------------------------
-# Vecteurs propres -- les deux primitives canoniques
+# Eigenvectors -- the two canonical primitives
 # ---------------------------------------------------------------------------
 
 def _vtk_scalar_to_numpy(vtki):
-    """``SCALARS`` d'un vtkImageData -> ndarray ``(nx, ny, nz)``, vue transposee.
+    """``SCALARS`` of a vtkImageData -> ``(nx, ny, nz)`` ndarray, transposed view.
 
-    Applique la conversion canonique (voir la docstring du module).
+    Applies the canonical conversion (see the module docstring).
     """
     import vtk.util.numpy_support as VN
 
     array = vtki.GetPointData().GetScalars()
     if array is None:
         raise ValueError(
-            "le fichier ne contient aucun tableau SCALARS/COLOR_SCALARS : "
-            "c'est un champ vecteur ? utiliser read_vector_field()"
+            "file contains no SCALARS/COLOR_SCALARS array: "
+            "is it a vector field? use read_vector_field()"
         )
     if array.GetNumberOfComponents() != 1:
         raise ValueError(
-            "SCALARS a {0} composantes : ce n'est pas un champ scalaire. "
-            "Utiliser read_vector_field().".format(array.GetNumberOfComponents())
+            "SCALARS with {0} components: this is not a scalar field. "
+            "Use read_vector_field().".format(array.GetNumberOfComponents())
         )
 
     dims = tuple(int(d) for d in vtki.GetDimensions())
@@ -162,48 +164,50 @@ def _vtk_scalar_to_numpy(vtki):
     npoints = dims[0] * dims[1] * dims[2]
     if flat.size != npoints:
         raise ValueError(
-            "le fichier annonce DIMENSIONS {0} ({1} points) mais contient "
-            "{2} valeurs".format(dims, npoints, flat.size)
+            "file declares DIMENSIONS {0} ({1} points) but contains "
+            "{2} values".format(dims, npoints, flat.size)
         )
     return flat.reshape(dims[2], dims[1], dims[0]).transpose()
 
 
 def _vtk_vectors_to_numpy(vtki):
-    """``VECTORS`` d'un vtkImageData -> triplet ``(x, y, z)`` de ndarray 3D.
+    """``VECTORS`` of a vtkImageData -> ``(x, y, z)`` triplet of 3D ndarrays.
 
-    vtk rend un tableau **entrelace** ``(npoints, 3)`` : la ligne ``p`` est le
-    vecteur du point ``p``, ce n'est **pas** du component-major. Decouper en
-    colonnes puis appliquer la conversion canonique a chaque colonne donne le
-    resultat correct ; traiter le tableau comme ``(3, npoints)`` donne un
-    volume transpose (et un |v| moyen de 0.13 au lieu de 1.0 sur les goldens).
+    vtk returns an **interleaved** ``(npoints, 3)`` array: row ``p``
+    is the vector of point ``p``, this is **not** component-major.
+    Slicing columns then applying the canonical conversion to each
+    column gives the correct result; treating the array as
+    ``(3, npoints)`` gives a transposed volume (and a mean |v| of
+    0.13 instead of 1.0 on the goldens).
     """
     import vtk.util.numpy_support as VN
 
     array = vtki.GetPointData().GetVectors()
     if array is None:
         raise ValueError(
-            "le fichier ne contient aucun tableau VECTORS : c'est un champ "
-            "scalaire ? utiliser read_scalar_field()"
+            "file contains no VECTORS array: is it a scalar "
+            "field? use read_scalar_field()"
         )
     if array.GetNumberOfComponents() != 3:
         raise ValueError(
-            "VECTORS a {0} composantes (3 attendues)".format(
+            "VECTORS with {0} components (3 expected)".format(
                 array.GetNumberOfComponents())
         )
 
     dims = tuple(int(d) for d in vtki.GetDimensions())
     npoints = dims[0] * dims[1] * dims[2]
-    table = VN.vtk_to_numpy(array)          # (npoints, 3), entrelace
+    table = VN.vtk_to_numpy(array)          # (npoints, 3), interleaved
     if table.ndim != 2 or table.shape != (npoints, 3):
         raise ValueError(
-            "VECTORS : forme {0} inattendue pour DIMENSIONS {1}".format(
+            "VECTORS: shape {0} unexpected for DIMENSIONS {1}".format(
                 table.shape, dims)
         )
 
     out = []
     for comp in range(3):
-        # `table[:, comp]` est une vue str idee, mais dont le pas correspond
-        # exactement a p = i + nx*j + nx*ny*k : le reshape 3D reste une vue.
+        # `table[:, comp]` is a strided view, but with a stride
+        # matching exactly p = i + nx*j + nx*ny*k: the 3D reshape
+        # stays a view.
         out.append(table[:, comp].reshape(dims[2], dims[1], dims[0]).transpose())
     return out[0], out[1], out[2]
 
@@ -213,11 +217,12 @@ def _vtk_vectors_to_numpy(vtki):
 # ---------------------------------------------------------------------------
 
 def _vtk_format(path, xml=True):
-    """`'.vtk'` ou `'.vti'` pour un nom de fichier.
+    """`'.vtk'` or `'.vti'` for a file name.
 
-    L'extension prime sur le drapeau `xml`, comme dans le py2. Si l'extension
-    n'est ni ``.vtk`` ni ``.vti`` mais valide pour un autre format, on refuse
-    d'ecrire du vtk dedans ; si elle est absente, `xml` tranche.
+    The extension takes precedence over the `xml` flag, as in py2.
+    If the extension is neither ``.vtk`` nor ``.vti`` but is valid
+    for another format, writing vtk into it is refused; if it is
+    absent, `xml` decides.
     """
     ext = os.path.splitext(os.fspath(path))[1].lower()
     if ext == _EXT_VTK:
@@ -226,8 +231,8 @@ def _vtk_format(path, xml=True):
         return _EXT_VTI
     if ext in SUPPORTED_EXTENSIONS:
         raise ValueError(
-            "numpy_to_vtk ne peut ecrire que du vtk ; {0!r} est un format "
-            "hdf5/npy. Utiliser write_image() ou write_vector_field().".format(ext)
+            "numpy_to_vtk can only write vtk; {0!r} is an "
+            "hdf5/npy format. Use write_image() or write_vector_field().".format(ext)
         )
     return _EXT_VTI if xml else _EXT_VTK
 
@@ -238,8 +243,8 @@ def _vtk_array_type(dtype):
         return _VTK_ARRAY_TYPES[dtype]
     except KeyError:
         raise ValueError(
-            "VTK ne sait pas representer le dtype {0}. Types acceptes : {1}. "
-            "Convertir explicitement (par exemple .astype(np.float32)).".format(
+            "VTK cannot represent dtype {0}. Accepted types: {1}. "
+            "Convert explicitly (e.g. .astype(np.float32)).".format(
                 dtype,
                 ", ".join(sorted(str(d) for d in _VTK_ARRAY_TYPES)),
             )
@@ -253,15 +258,15 @@ def _new_image_data(shape):
         shape = (shape[0], shape[1], 1)
     image = vtk.vtkImageData()
     image.SetDimensions(int(shape[0]), int(shape[1]), int(shape[2]))
-    # pymiam raisonne en voxels unitaires : SPACING/ORIGIN du py2 valaient
-    # toujours (1,1,1)/(0,0,0) et n'etaient jamais relus.
+    # pymiam reasons in unit voxels: the py2 SPACING/ORIGIN always
+    # were (1,1,1)/(0,0,0) and were never read.
     image.SetSpacing(1.0, 1.0, 1.0)
     image.SetOrigin(0.0, 0.0, 0.0)
     return image
 
 
 def _write_vtk(arr, path, fmt, vectors=False, name="scalars"):
-    """Ecrit `arr` (3D) ou un triplet (x, y, z) dans un fichier vtk."""
+    """Write `arr` (3D) or a triplet (x, y, z) to a vtk file."""
     import vtk
     import vtk.util.numpy_support as VN
 
@@ -269,15 +274,15 @@ def _write_vtk(arr, path, fmt, vectors=False, name="scalars"):
         writer = vtk.vtkStructuredPointsWriter()
     elif fmt == _EXT_VTI:
         writer = vtk.vtkXMLImageDataWriter()
-    else:  # pragma: no cover - _vtk_format ne retourne que ces deux valeurs
-        raise ValueError("format vtk inconnu : {0!r}".format(fmt))
+    else:  # pragma: no cover - _vtk_format only returns these two values
+        raise ValueError("unknown vtk format: {0!r}".format(fmt))
 
     if vectors:
         x, y, z = arr
         stacked = np.stack([x, y, z], axis=0)       # (3, nx, ny, nz), C-order
         image = _new_image_data(x.shape)
-        # `stacked.transpose()` est (nz, ny, nx, 3) : le ravel C-order donne
-        # x-fastest puis composante, soit exactement l'entrelacement VTK.
+        # `stacked.transpose()` is (nz, ny, nx, 3): the C-order ravel
+        # gives x-fastest then component, exactly the VTK interleaving.
         flat = np.ascontiguousarray(stacked.transpose()).reshape(-1, 3)
         array = VN.numpy_to_vtk(flat, deep=1, array_type=_vtk_array_type(flat.dtype))
         array.SetName(name)
@@ -285,12 +290,12 @@ def _write_vtk(arr, path, fmt, vectors=False, name="scalars"):
     else:
         if arr.ndim != 3:
             raise ValueError(
-                "write_image n'ecrit que des scalaires 3D en vtk ; forme "
-                "recue : {0}. Utiliser write_vector_field() pour un "
-                "champ vecteur.".format(arr.shape)
+                "write_image only writes 3D scalars in vtk; "
+                "shape received: {0}. Use write_vector_field() for "
+                "a vector field.".format(arr.shape)
             )
         image = _new_image_data(arr.shape)
-        # <- la conversion canonique ecriture
+        # <- the canonical write conversion
         flat = np.ascontiguousarray(arr.transpose()).ravel()
         array = VN.numpy_to_vtk(flat, deep=1, array_type=_vtk_array_type(flat.dtype))
         array.SetName(name)
@@ -306,7 +311,7 @@ def _write_vtk(arr, path, fmt, vectors=False, name="scalars"):
 
 
 # ---------------------------------------------------------------------------
-# Ecriture hdf5 / npy
+# hdf5 / npy writing
 # ---------------------------------------------------------------------------
 
 def _write_h5(arr, path, dataset):
@@ -317,29 +322,30 @@ def _write_h5(arr, path, dataset):
 
 
 def _write_npy(arr, path):
-    # `dataset` n'a pas de sens pour un .npy (un seul tableau par fichier) :
-    # il est ignore, ce qui permet a l'appelant de passer le nom par defaut.
+    # `dataset` is meaningless for a .npy (single array per file):
+    # it is ignored, which lets the caller pass the default name.
     np.save(os.fspath(path), np.ascontiguousarray(arr), allow_pickle=False)
 
 
 # ---------------------------------------------------------------------------
-# Resolution du dataset hdf5
+# hdf5 dataset resolution
 # ---------------------------------------------------------------------------
 
 def _h5_dataset_name(hf, dataset):
-    """Nom du dataset a lire dans un ``h5py.File`` deja ouvert.
+    """Name of the dataset to read in an already-open ``h5py.File``.
 
-    Le py2 faisait ``list(f.keys())[0]``. C'est fragile : l'ordre des cles d'un
-    fichier hdf5 n'est **pas** l'ordre de creation, et un fichier a deux
-    datasets (par exemple ceux ecrits par ``save_ma_as_hdf5``) renvoyait
-    silencieusement le mauvais. Ici ``dataset=None`` n'est accepte que si le
-    fichier ne contient qu'un dataset ; sinon on leve, en listant les noms.
+    The py2 did ``list(f.keys())[0]``. That is fragile: the key order
+    of an hdf5 file is **not** creation order, and a file with two
+    datasets (e.g. those written by ``save_ma_as_hdf5``) silently
+    returned the wrong one. Here ``dataset=None`` is only accepted if
+    the file holds a single dataset; otherwise we raise, listing the
+    names.
     """
     if dataset is not None:
         if dataset not in hf:
             raise ValueError(
-                "dataset {0!r} absent de {1!r} ; datasets presents : {2}".format(
-                    dataset, hf.filename, ", ".join(sorted(hf.keys())) or "(aucun)"
+                "dataset {0!r} absent from {1!r} ; datasets present: {2}".format(
+                    dataset, hf.filename, ", ".join(sorted(hf.keys())) or "(none)"
                 )
             )
         return dataset
@@ -348,25 +354,25 @@ def _h5_dataset_name(hf, dataset):
     if len(keys) == 1:
         return keys[0]
     if not keys:
-        raise ValueError("{0!r} ne contient aucun dataset".format(hf.filename))
+        raise ValueError("{0!r} contains no dataset".format(hf.filename))
     raise ValueError(
-        "{0!r} contient {1} datasets ({2}) : il faut nommer celui a lire, "
-        "ex. dataset={3!r}".format(hf.filename, len(keys), ", ".join(keys),
-                                   keys[0])
+        "{0!r} contains {1} datasets ({2}): the one to read must be "
+        "named, e.g. dataset={3!r}".format(hf.filename, len(keys), ", ".join(keys),
+                                           keys[0])
     )
 
 
 def _read_h5_array(path, dataset):
-    """Lecture ndarray via hdf5 ou npy, sans interpretation.
+    """ndarray read via hdf5 or npy, without interpretation.
 
-    Un ``.npy`` portant exactement un tableau anonyme : lui passer un nom de
-    dataset est une erreur d'appel, pas une requete.
+    A ``.npy`` holds exactly one anonymous array: passing a dataset
+    name is a call error, not a query.
     """
     if dataset is not None and not _is_hdf5(path):
         raise ValueError(
-            "un fichier {0} contient exactement un tableau anonyme : "
-            "`dataset` n'a pas de sens. Utiliser read_image({1!r}) "
-            "directement.".format(_extension(path), os.fspath(path))
+            "a {0} file contains exactly one anonymous array: "
+            "`dataset` is meaningless. Use read_image({1!r}) "
+            "directly.".format(_extension(path), os.fspath(path))
         )
 
     if _is_hdf5(path):
@@ -384,36 +390,36 @@ def _is_h5py(path):
 
 
 # ---------------------------------------------------------------------------
-# Verifications de forme
+# Shape checks
 # ---------------------------------------------------------------------------
 
 def _as_scalar_array(arr):
-    """Valide un scalaire 2D/3D et promeut 2D -> (nx, ny, 1)."""
+    """Validate a 2D/3D scalar and promote 2D -> (nx, ny, 1)."""
     arr = np.asarray(arr)
     if arr.ndim == 2:
         arr = arr[:, :, np.newaxis]
     if arr.ndim != 3:
         raise ValueError(
-            "un champ scalaire doit etre 2D ou 3D, forme recue : {0}".format(
+            "a scalar field must be 2D or 3D, shape received: {0}".format(
                 arr.shape)
         )
     return arr
 
 
 def _as_vector_triplet(x, y, z):
-    """Valide (x, y, z) et renvoie un triplet de ndarray 3D de meme forme."""
+    """Validate (x, y, z) and return a triplet of 3D ndarrays of equal shape."""
     comps = [np.asarray(c) for c in (x, y, z)]
     shapes = {c.shape for c in comps}
     if len(shapes) != 1:
         raise ValueError(
-            "x, y et z doivent avoir la meme forme ; recu : {0}".format(
+            "x, y and z must have the same shape; received: {0}".format(
                 ", ".join(str(c.shape) for c in comps))
         )
     if comps[0].ndim == 2:
         comps = [c[:, :, np.newaxis] for c in comps]
     elif comps[0].ndim != 3:
         raise ValueError(
-            "x, y et z doivent etre 2D ou 3D, forme recue : {0}".format(
+            "x, y and z must be 2D or 3D, shape received: {0}".format(
                 comps[0].shape)
         )
     return comps
@@ -422,14 +428,14 @@ def _as_vector_triplet(x, y, z):
 def _check_scalar_shape(arr, path):
     if arr.ndim == 4 and arr.shape[0] == 3:
         raise ValueError(
-            "{0!r} contient un tableau de forme {1} : c'est la convention "
-            "vecteur (3, nx, ny, nz). Utiliser read_vector_field().".format(
+            "{0!r} contains an array of shape {1}: this is the vector "
+            "convention (3, nx, ny, nz). Use read_vector_field().".format(
                 os.fspath(path), arr.shape)
         )
     if arr.ndim not in (2, 3):
         raise ValueError(
-            "read_scalar_field attend un tableau 2D ou 3D dans {0!r}, "
-            "forme lue : {1}".format(os.fspath(path), arr.shape)
+            "read_scalar_field expects a 2D or 3D array in {0!r}, "
+            "shape read: {1}".format(os.fspath(path), arr.shape)
         )
     return arr
 
@@ -437,51 +443,54 @@ def _check_scalar_shape(arr, path):
 def _check_vector_shape(arr, path):
     if arr.ndim != 4 or arr.shape[0] != 3:
         raise ValueError(
-            "read_vector_field attend la convention (3, nx, ny, nz) ; "
-            "{0!r} contient un tableau de forme {1}. "
-            "Un scalaire se lit avec read_scalar_field().".format(
+            "read_vector_field expects the (3, nx, ny, nz) convention; "
+            "{0!r} contains an array of shape {1}. "
+            "A scalar is read with read_scalar_field().".format(
                 os.fspath(path), arr.shape)
         )
     return arr
 
 
 # ---------------------------------------------------------------------------
-# API principale
+# Main API
 # ---------------------------------------------------------------------------
 
 def read_image(path, dataset=None, dtype=None):
-    """Lit un volume et renvoie un ndarray tel quel, sans interpretation.
+    """Read a volume and return a plain ndarray, without interpretation.
 
     Parameters
     ----------
     path : str or os.PathLike
-        Extension supportee : ``.vtk``, ``.vti``, ``.h5``, ``.hdf5``, ``.npy``.
+        Supported extensions: ``.vtk``, ``.vti``, ``.h5``, ``.hdf5``,
+        ``.npy``.
     dataset : str or None
-        Nom du dataset hdf5. ``None`` = « l'unique dataset du fichier » ; si le
-        fichier en contient plusieurs, une ``ValueError`` les liste. Sans effet
-        sur ``.vtk``/``.vti``. Interdit sur ``.npy`` (un seul tableau anonyme).
+        Name of the hdf5 dataset. ``None`` = "the file's only
+        dataset"; if the file holds several, a ``ValueError`` lists
+        them. No effect on ``.vtk``/``.vti``. Forbidden on ``.npy``
+        (single anonymous array).
     dtype : numpy dtype or None
-        ``None`` (defaut) = on renvoie le dtype du fichier. Sinon conversion,
-        typiquement ``np.float32`` pour economiser de la memoire sur un champ
-        volumique. Les goldens sont deja en float32 : la conversion est donc
-        sans perte pour eux.
+        ``None`` (default) = return the file's dtype. Otherwise a
+        conversion, typically ``np.float32`` to save memory on a
+        volumetric field. The goldens are already float32: the
+        conversion is therefore lossless for them.
 
     Returns
     -------
     ndarray
-        ``(nx, ny, nz)`` pour un scalaire, ``(3, nx, ny, nz)`` pour un vecteur
-        (convention de ce module, voir la docstring du module).
+        ``(nx, ny, nz)`` for a scalar, ``(3, nx, ny, nz)`` for a
+        vector (convention of this module, see the module docstring).
 
     Raises
     ------
     ValueError
-        Extension inconnue, ou dataset absent / ambigu.
+        Unknown extension, or absent / ambiguous dataset.
 
     Notes
     -----
-    Le resultat vtk est une **vue transposee** (resultat de ``.transpose()``),
-    donc non C-contigu : c'est la conversion canonique, sans copie. Utiliser
-    ``np.ascontiguousarray`` si un calcul en aval l'exige.
+    The vtk result is a **transposed view** (result of
+    ``.transpose()``), hence not C-contiguous: that is the canonical
+    conversion, with no copy. Use ``np.ascontiguousarray`` if a
+    downstream computation requires it.
     """
     ext = _extension(path)
 
@@ -493,27 +502,27 @@ def read_image(path, dataset=None, dtype=None):
         reader.SetFileName(os.fspath(path))
         reader.Update()
         image = reader.GetOutput()
-        # Un vtkImageData peut porter des SCALARS *et* des VECTORS ; l'API
-        # historique de ce module lit toujours les SCALARS.
+        # A vtkImageData can carry SCALARS *and* VECTORS; the
+        # historical API of this module always reads the SCALARS.
         return _resolve_dtype(_vtk_scalar_to_numpy(image), dtype)
 
     return _resolve_dtype(_read_h5_array(path, dataset), dtype)
 
 
 def write_image(arr, path, dataset="data", dtype=None):
-    """Ecrit un volume.
+    """Write a volume.
 
-    ``.vtk``/``.vti`` : scalaire 3D uniquement (une composante `VECTORS` passe
-    par ``write_vector_field``). ``.h5``/``.hdf5`` : un dataset de forme
-    ``arr.shape``. ``.npy`` : ``np.save`` — `dataset` est alors ignore, un .npy
-    portant un seul tableau anonyme.
+    ``.vtk``/``.vti``: 3D scalar only (a `VECTORS` component goes
+    through ``write_vector_field``). ``.h5``/``.hdf5``: one dataset
+    of shape ``arr.shape``. ``.npy``: ``np.save`` -- `dataset` is
+    then ignored, a .npy holding a single anonymous array.
 
-    Un scalaire 2D est promu en ``(nx, ny, 1)``, comme le faisait
-    l'ancien ``save_image``.
+    A 2D scalar is promoted to ``(nx, ny, 1)``, as the old
+    ``save_image`` did.
 
-    `dtype` : ``None`` (defaut) = on ecrit le dtype de `arr`. Sinon conversion
-    avant ecriture ; c'est le seul endroit ou une conversion **perte** est
-    possible, donc c'est explicite et non automatique.
+    `dtype` : ``None`` (default) = write `arr`'s dtype. Otherwise a
+    conversion before writing; that is the only place where a **lossy**
+    conversion is possible, hence explicit and not automatic.
     """
     ext = _extension(path)
     arr = _resolve_dtype(np.asarray(arr), dtype)
@@ -521,12 +530,13 @@ def write_image(arr, path, dataset="data", dtype=None):
     if arr.ndim == 4:
         if ext in (_EXT_VTK, _EXT_VTI):
             raise ValueError(
-                "write_image n'ecrit que des scalaires 3D en vtk ; forme recue : "
-                "{0}. Utiliser write_vector_field() pour un champ vecteur "
-                "(3, nx, ny, nz).".format(arr.shape)
+                "write_image only writes 3D scalars in vtk; shape "
+                "received: {0}. Use write_vector_field() for a vector "
+                "field (3, nx, ny, nz).".format(arr.shape)
             )
-        # h5 / npy : la forme (3, nx, ny, nz) est la convention vecteur de ce
-        # module et se relit avec read_vector_field(). On l'accepte tel quel.
+        # h5 / npy: the (3, nx, ny, nz) shape is this module's vector
+        # convention and reads back with read_vector_field(). Accepted
+        # as-is.
 
     if ext in (_EXT_VTK, _EXT_VTI):
         _write_vtk(_as_scalar_array(arr), path, ext, vectors=False,
@@ -541,29 +551,31 @@ def write_image(arr, path, dataset="data", dtype=None):
 
 
 def read_scalar_field(path, dataset=None, dtype=None):
-    """Lit un champ **scalaire** et refuse explicitement un champ vecteur.
+    """Read a **scalar** field and explicitly refuse a vector field.
 
-    Meme lecture que ``read_image``, plus une verification de forme : sur
-    ``.h5``/``.npy``, un tableau de forme ``(3, nx, ny, nz)`` leve une
-    ``ValueError`` qui nomme ``read_vector_field``. Rien n'est devine.
+    Same read as ``read_image``, plus a shape check: on
+    ``.h5``/``.npy``, an array of shape ``(3, nx, ny, nz)`` raises a
+    ``ValueError`` naming ``read_vector_field``. Nothing is guessed.
     """
     arr = read_image(path, dataset, dtype)
     return _check_scalar_shape(arr, path)
 
 
 def read_vector_field(path, dataset=None, dtype=None):
-    """Lit un champ **vecteur** et renvoie le triplet ``(x, y, z)``.
+    """Read a **vector** field and return the ``(x, y, z)`` triplet.
 
-    ``.vtk``/``.vti`` : le tableau ``VECTORS`` (entrelace, ``(npoints, 3)``),
-    decoupe en trois composantes puis converti par la regle canonique.
-    ``.h5``/``.hdf5``/``.npy`` : un dataset/tableau de forme ``(3, nx, ny, nz)``
-    (convention unique de ce module). Toute autre forme leve une ``ValueError``
-    qui nomme ``read_scalar_field`` : la fonction ne devine pas.
+    ``.vtk``/``.vti``: the ``VECTORS`` array (interleaved,
+    ``(npoints, 3)``), split into three components then converted by
+    the canonical rule. ``.h5``/``.hdf5``/``.npy``: a dataset/array
+    of shape ``(3, nx, ny, nz)`` (the only convention of this module).
+    Any other shape raises a ``ValueError`` naming
+    ``read_scalar_field``: the function does not guess.
 
-    Les trois ndarray renvoyes sont des **vues** sur le tableau lu.
+    The three returned ndarrays are **views** onto the read array.
 
-    `dtype` : ``None`` (defaut) = dtype du fichier. Sinon les trois composantes
-    sont renvoyees dans ce dtype (une seule copie du tableau entrelace).
+    `dtype` : ``None`` (default) = the file's dtype. Otherwise the
+    three components are returned in that dtype (a single copy of the
+    interleaved array).
     """
     ext = _extension(path)
 
@@ -585,16 +597,17 @@ def read_vector_field(path, dataset=None, dtype=None):
 
 
 def write_vector_field(x, y, z, path, dataset="vectors", dtype=None):
-    """Ecrit un champ vecteur donne sous forme de trois composantes.
+    """Write a vector field given as three components.
 
-    ``.vtk``/``.vti`` : un tableau ``VECTORS`` entrelace.
-    ``.h5``/``.hdf5`` : un dataset ``(3, nx, ny, nz)``.
-    ``.npy`` : un tableau ``(3, nx, ny, nz)``.
+    ``.vtk``/``.vti``: a single interleaved ``VECTORS`` array.
+    ``.h5``/``.hdf5``: a single ``(3, nx, ny, nz)`` dataset.
+    ``.npy``: a single ``(3, nx, ny, nz)`` array.
 
-    `dataset` sert de nom de dataset hdf5 et de nom de tableau VTK ; il est
-    ignore pour ``.npy``. Un triplet 2D est promu en ``(nx, ny, 1)``.
-    `dtype` : ``None`` (defaut) = dtype des composantes ; sinon conversion
-    avant ecriture (conversion **perte** possible, donc explicite).
+    `dataset` is the hdf5 dataset name and the VTK array name; it is
+    ignored for ``.npy``. A 2D triplet is promoted to ``(nx, ny, 1)``.
+    `dtype` : ``None`` (default) = the components' dtype; otherwise a
+    conversion before writing (**lossy** conversion possible, hence
+    explicit).
     """
     ext = _extension(path)
     comps = _as_vector_triplet(x, y, z)
@@ -614,75 +627,78 @@ def write_vector_field(x, y, z, path, dataset="vectors", dtype=None):
 
 
 # ---------------------------------------------------------------------------
-# Fichier d'accompagnement -- schema "pymiam.run/1"
+# Companion file -- schema "pymiam.run/1"
 # ---------------------------------------------------------------------------
 #
-# Pourquoi ce fichier existe
+# Why this file exists
 # --------------------------
-# Un volume de directions locales, ou un champ d'orientations, ne dit rien de
-# la configuration qui l'a produit. Or la configuration **change le resultat** :
-# `n_dir` change l'echantillonnage angulaire, un voxel de bord change ce qui se
-# passe sur les voxels qui touchent le bord (et il y en a toujours), le mode de
-# rayon change le scalaire, `parallel` et le nombre de threads de numba
-# apparaissent dans le contexte d'execution. Un fichier de reference sans ces
-# informations demande un **balayage complet** pour etre interprete ; c'est
-# exactement le temps perdu que ce sidecar fait economiser.
+# A volume of local directions, or an orientation field, says nothing
+# about the configuration that produced it. Yet the configuration
+# **changes the result**: `n_dir` changes the angular sampling, a
+# border voxel changes what happens on voxels touching the border (and
+# there always are some), the radius mode changes the scalar,
+# `parallel` and the numba thread count appear in the execution
+# context. A reference file without this information demands a **full
+# sweep** to be interpreted; that is exactly the time this sidecar
+# saves.
 #
-# Regle de nommage (une seule, sans exception)
+# Naming rule (a single one, no exception)
 # -------------------------------------------
-# Le sidecar d'un fichier de sortie est le chemin de sortie **sans extension**,
-# plus ``.json`` :
+# The sidecar of an output file is the output path **without
+# extension**, plus ``.json``:
 #
 #     SCALAR-R2-toto.vtk  ->  SCALAR-R2-toto.json
 #     SCALAR-R2-toto.vti  ->  SCALAR-R2-toto.json
 #     SCALAR-R2-toto.h5   ->  SCALAR-R2-toto.json
 #
-# Donc, pour une sortie `.h5` qui contient plusieurs champs, le sidecar est
-# d'autant plus utile : le nom de base est **le nom du fichier lui-meme**, et
-# rien n'y distingue le champ vecteur du champ scalaire. C'est le bloc
-# ``outputs`` du JSON qui dit lequel est lequel.
+# So, for a `.h5` output holding several fields, the sidecar is all
+# the more useful: the base name is **the file name itself**, and
+# nothing in it distinguishes the vector field from the scalar field.
+# It is the ``outputs`` block of the JSON that says which is which.
 #
-# Ce qui est ecrit, et pourquoi
+# What is written, and why
 # ----------------------------
-# * ``input.sha256`` : empreinte du tableau tel qu'il a ete lu **apres** le
-#   bord eventuel, donc l'image exactement envoyee au kernel. Sans elle, deux
-#   images differentes -- typiquement la meme image stockee en ordre Fortran ou
-#   en C, ou decalee d'un voxel -- sont indiscernables, et l'ecart de resultat
-#   qui en decoule est inexplique.
-# * ``input.pad_before_compute`` : nombre de voxels de fond ajoutes avant calcul.
-#   Ce n'est pas un detail depresentation : `limit = 2 * max(img.shape)` dans le
-#   kernel, donc le nombre de pas de marche -- et donc la demi-corde -- depend
-#   directement de cette valeur. `1` est la valeur du pilote d'origine.
-# * ``input.shape`` est la forme **avant** bord ; ``input.padded_shape`` celle du
-#   tableau effectivement calcule. Les deux, parce que c'est precisement la
-#   confusion que `pad_before_compute` est cense lever.
-# * ``input.file_sha256`` : empreinte des **octets du fichier** tel qu'il est
-#   sur le disque, avant toute normalisation. Elle detecte une modification que
-#   la normalisation rendrait invisible (passer 255 en 200 ne change pas une
-#   image seuilisee).
-# * ``environment.numba_threads`` : le nombre de threads fait partie du contexte
-#   d'execution, au meme titre que la version de numba.
-# * ``parameters.list_of_coords`` : `"auto"` si tous les voxels de l'objet ont
-#   ete traites, sinon une **description** de la selection (nombre, bornes,
-#   empreinte). Jamais la liste : 78 722 triplets dans un JSON sont illisibles et
-#   cela n'apporte rien a la reproductibilite.
+# * ``input.sha256``: fingerprint of the array as read **after** the
+#   optional padding, i.e. the exact image sent to the kernel.
+#   Without it, two different images -- typically the same image
+#   stored in Fortran or in C order, or shifted by one voxel -- are
+#   indistinguishable, and the resulting discrepancy is unexplained.
+# * ``input.pad_before_compute``: number of background voxels added
+#   before computing. This is not a presentation detail: with
+#   `limit = 2 * max(img.shape)` in the kernel, the number of march
+#   steps -- and therefore the half-chord -- depends directly on this
+#   value. `1` is the value of the original driver.
+# * ``input.shape`` is the shape **before** padding;
+#   ``input.padded_shape`` that of the actually computed array. Both,
+#   because that is precisely the confusion `pad_before_compute` is
+#   meant to dispel.
+# * ``input.file_sha256``: fingerprint of the **file bytes** as they
+#   are on disk, before any normalization. It detects a change that
+#   normalization would render invisible (passing 255 to 200 does not
+#   change a thresholded image).
+# * ``environment.numba_threads``: the thread count is part of the
+#   execution context, just like the numba version.
+# * ``parameters.list_of_coords``: `"auto"` if every object voxel was
+#   processed, otherwise a **description** of the selection (count,
+#   bounds, fingerprint). Never the list: 78,722 triplets in a JSON
+#   are unreadable and add nothing to reproducibility.
 
-#: Version du schema du JSON d'accompagnement.
+#: Version of the companion JSON schema.
 METADATA_SCHEMA = "pymiam.run/1"
 
 _METADATA_EXT = ".json"
 
-#: Politiques de binarisation d'une image d'entree.
+#: Binarization policies for an input image.
 BINARY_POLICIES = ("auto", "already_binary", "threshold", "raw")
 
 
 def metadata_path(output_path):
-    """Chemin du sidecar associe a un fichier de sortie.
+    """Path of the sidecar associated with an output file.
 
-    Regle unique : **le chemin de sortie sans extension**, plus ``.json``.
-    Fonctionne pour n'importe quelle extension, y compris une extension inconnue
-    de ce module (``out.mhd`` -> ``out.json``) : la regle porte sur le nom de
-    base, pas sur le format.
+    Single rule: **the output path without extension**, plus ``.json``.
+    Works for any extension, including an extension unknown to this
+    module (``out.mhd`` -> ``out.json``): the rule bears on the base
+    name, not the format.
 
     >>> metadata_path("SCALAR-R2-toto.vtk")
     'SCALAR-R2-toto.json'
@@ -695,14 +711,14 @@ def _sidecar_path(path):
     return base + _METADATA_EXT
 
 
-# --- empreintes ------------------------------------------------------------
+# --- fingerprints ------------------------------------------------------------
 
 def sha256_file(path, chunk=1 << 20):
-    """SHA256 des **octets** d'un fichier, lu par blocs de `chunk` octets.
+    """SHA256 of the **bytes** of a file, read in `chunk`-byte blocks.
 
-    C'est l'empreinte du conteneur, pas de l'image : elle change des que le
-    fichier change, y compris quand le contenu logique est identique
-    (entete vtk, ordre des donnees, compression).
+    This is the fingerprint of the container, not of the image: it
+    changes whenever the file changes, even when the logical content
+    is identical (vtk header, data order, compression).
     """
     digest = hashlib.sha256()
     with open(os.fspath(path), "rb") as handle:
@@ -712,38 +728,39 @@ def sha256_file(path, chunk=1 << 20):
 
 
 def image_digest(arr):
-    """SHA256 canonique d'un ndarray : **forme**, **dtype**, puis octets C-order.
+    """Canonical SHA256 of an ndarray: **shape**, **dtype**, then C-order bytes.
 
-    Le nom de la fonction est un piege volontaire : on ne hache pas un fichier
-    mais le tableau de travail. La forme et le dtype entrent dans l'empreinte
-    pour que deux tableaux de memes octets mais de forme differente (ou
-    transposes) n'aient pas la meme empreinte -- ce qui est exactement le piege
-    d'ordre VTK de ce module.
+    The function name is a deliberate trap: a file is not hashed,
+    but the working array. Shape and dtype enter the fingerprint so
+    that two arrays with the same bytes but different shapes (or
+    transposed) do not share a fingerprint -- which is exactly this
+    module's VTK ordering trap.
 
-    Cout : une copie C-contigu du tableau si `arr` ne l'est pas, plus la
-    serialisation de `arr.tobytes()` (soit 1 octet par voxel). A 512^3 en
-    uint8 c'est 134 Mo -- c'est le prix d'une empreinte honnete, et il est
-    evitable en ne calculant le SHA256 qu'une fois par ecriture.
+    Cost: one C-contiguous copy of the array if `arr` is not, plus
+    the serialization of `arr.tobytes()` (i.e. one byte per voxel).
+    At 512^3 in uint8 that is 134 MB -- the price of an honest
+    fingerprint, avoidable by computing the SHA256 only once per
+    write.
     """
     arr = np.ascontiguousarray(arr)
     digest = hashlib.sha256()
     digest.update("shape={0};dtype={1};".format(tuple(arr.shape),
-                                                arr.dtype.str).encode("utf-8"))
+                                                    arr.dtype.str).encode("utf-8"))
     digest.update(arr.tobytes())
     return digest.hexdigest()
 
 
 def describe_environment():
-    """Bloc ``environment`` : le contexte d'execution, mesure, pas declare.
+    """``environment`` block: the execution context, measured, not declared.
 
-    ``numba_threads`` est `numba.get_num_threads()`, donc le nombre de threads
-    reellement utilise au moment de l'ecriture. Il fait partie du contexte
-    d'execution : avec le lissage Gauss-Seidel d'origine (non reproductible)
-    c'etait la source du probleme ; meme reproductible, il documente comment le
-    run a ete fait.
+    ``numba_threads`` is `numba.get_num_threads()`, i.e. the number
+    of threads actually in use at write time. It is part of the
+    execution context: with the original (non-reproducible)
+    Gauss-Seidel smoothing it was the source of the problem; even
+    reproducible, it documents how the run was done.
 
-    Aucune dependance optionnelle n'est importee au niveau module : `numba` est
-    absent, on ecrit alors ``null`` plutot que de lever.
+    No optional dependency is imported at module level: if `numba`
+    is absent, ``null`` is written instead of raising.
     """
     numba_version = None
     numba_threads = None
@@ -752,7 +769,7 @@ def describe_environment():
 
         numba_version = numba.__version__
         numba_threads = int(numba.get_num_threads())
-    except Exception:  # pragma: no cover - depend de l'environnement
+    except Exception:  # pragma: no cover - depends on the environment
         pass
 
     return {
@@ -770,20 +787,20 @@ def _utc_now():
         timespec="seconds")
 
 
-# --- normalisation de l'image d'entree -------------------------------------
+# --- input image normalization -------------------------------------
 
 def resolve_binary_policy(img):
-    """Choisit la politique de binarisation pour une image lue.
+    """Choose the binarization policy for a read image.
 
-    ``"already_binary"`` si l'image ne contient que des 0 et des 1, sinon
-    ``"threshold"``. C'est la seule politique qui fonctionne a la fois sur une
-    image deja binaire (laisser sucher 0-1 sur du 0-1 donnerait du vide) et sur
-    une image 0-255 (laisser passer donnerait `value < 1` faux partout, donc un
-    fond solide).
+    ``"already_binary"`` if the image holds only 0s and 1s, else
+    ``"threshold"``. This is the only policy that works both on an
+    already-binary image (sucking 0-1 out of 0-1 would give empty)
+    and on a 0-255 image (letting it through would make `value < 1`
+    false everywhere, hence a solid background).
 
-    Le test est `0 <= min et max <= 1` et non `max <= 1` : une image entierement
-    negative doit etre seuilisee, pas reinterpretée comme `uint8` (ce qui la
-    convertirait en bruit par debordement).
+    The test is `0 <= min and max <= 1` and not `max <= 1`: an
+    entirely negative image must be thresholded, not reinterpreted as
+    `uint8` (which would convert it to noise by overflow).
     """
     arr = np.asarray(img)
     if arr.size == 0:
@@ -794,17 +811,18 @@ def resolve_binary_policy(img):
 
 
 def binarize(img, policy="auto"):
-    """Rend une image `uint8` 0/1 selon `policy`.
+    """Make a `uint8` 0/1 image according to `policy`.
 
-    ``"auto"`` : delegue a :func:`resolve_binary_policy` -- on prend l'image telle
-    quelle si elle est deja binaire, sinon on seuilise a ``> 127``.
-    ``"already_binary"`` : `astype(np.uint8)` sans test (l'appelant a verifie).
-    ``"threshold"`` : ``(img > 127)``, le seuil d'origine de la segmentation.
-    ``"raw"`` : aucune transformation, seulement le caste `uint8`.
+    ``"auto"``: delegate to :func:`resolve_binary_policy` -- take the
+    image as-is if it is already binary, else threshold at ``> 127``.
+    ``"already_binary"``: `astype(np.uint8)` without a test (the
+    caller checked). ``"threshold"``: ``(img > 127)``, the original
+    segmentation threshold. ``"raw"``: no transformation, just the
+    `uint8` cast.
     """
     if policy not in BINARY_POLICIES:
         raise ValueError(
-            "politique de binarisation inconnue : {0!r} (attendu : {1})".format(
+            "unknown binarization policy: {0!r} (expected: {1})".format(
                 policy, list(BINARY_POLICIES))
         )
     arr = np.asarray(img)
@@ -818,11 +836,12 @@ def binarize(img, policy="auto"):
 
 
 def pad_array(arr, pad=1, value=0):
-    """Borde `arr` de `pad` voxels de `value` sur les six faces.
+    """Pad `arr` with `pad` voxels of `value` on the six faces.
 
-    Octet pour octet equivalent a l'allocation historique
-    ``np.zeros(shape + 2*pad)`` suivie de ``out[pad:-pad, pad:-pad, pad:-pad]
-    = arr`` -- c'est donc bien la meme image que celle qui partait au kernel.
+    Byte-for-byte equivalent to the historical allocation
+    ``np.zeros(shape + 2*pad)`` followed by
+    ``out[pad:-pad, pad:-pad, pad:-pad] = arr`` -- hence exactly the
+    same image that went to the kernel.
     """
     pad = int(pad)
     arr = np.ascontiguousarray(arr)
@@ -833,60 +852,60 @@ def pad_array(arr, pad=1, value=0):
 
 
 def apply_box(arr, box):
-    """Sous-volume `box = [i0, i1, j0, j1, k0, k1]` (bornes exclusives)."""
+    """Sub-volume `box = [i0, i1, j0, j1, k0, k1]` (exclusive bounds)."""
     if box is None:
         return np.asarray(arr)
     box = [int(v) for v in box]
     if len(box) != 6:
         raise ValueError(
-            "box doit contenir 6 entiers (i0, i1, j0, j1, k0, k1) ; recu : "
-            "{0!r}".format(box)
+            "box must hold 6 integers (i0, i1, j0, j1, k0, k1); "
+            "received: {0!r}".format(box)
         )
     if arr.ndim != 3:
         raise ValueError(
-            "--box / input.box ne s'applique qu'a une image 3D ; l'image lue "
-            "est {0}D".format(arr.ndim)
+            "--box / input.box only applies to a 3D image; the read "
+            "image is {0}D".format(arr.ndim)
         )
     if any(box[i] >= box[i + 1] for i in (0, 2, 4)):
         raise ValueError(
-            "box mal ordonne : il faut i0 < i1, j0 < j1, k0 < k1 ; recu "
-            "{0!r}".format(box)
+            "box misordered: need i0 < i1, j0 < j1, k0 < k1; "
+            "received: {0!r}".format(box)
         )
     return arr[box[0]:box[1], box[2]:box[3], box[4]:box[5]]
 
 
-# --- description de la selection de voxels ---------------------------------
+# --- voxel selection description ---------------------------------
 
 def summarize_list_of_coords(list_of_coords):
-    """Decrit `list_of_coords` sans jamais dumper les triplets.
+    """Describe `list_of_coords` without ever dumping the triplets.
 
-    ``None`` (ou ``"auto"``) -> la chaine ``"auto"``, c'est-a-dire « tous les
-    voxels de l'objet ». Sinon un dict compact :
+    ``None`` (or ``"auto"``) -> the string ``"auto"``, i.e. "every
+    voxel of the object". Otherwise a compact dict:
 
         {"kind": "explicit", "count": 78722,
          "bbox": [[0, 99], [0, 99], [0, 99]], "sha256": "..."}
 
-    ``count`` + ``bbox`` + une empreinte des coordonnees suffisent a rejouer et
-    a comparer deux selections ; 78 722 triplets n'y ajouteraient rien.
-    Une description deja formee (dict avec une cle ``kind``) est acceptee telle
-    quelle, ce qui laisse la main a l'appelant pour decrire une selection qui
-    n'est pas une liste de triplets (masque, region, fichier...).
+    ``count`` + ``bbox`` + a fingerprint of the coordinates suffice to
+    replay and to compare two selections; 78,722 triplets would add
+    nothing. An already-formed description (a dict with a ``kind``
+    key) is accepted as-is, leaving the caller free to describe a
+    selection that is not a list of triplets (mask, region, file...).
     """
     if list_of_coords is None:
         return "auto"
     if isinstance(list_of_coords, str):
         if list_of_coords != "auto":
             raise ValueError(
-                "list_of_coords : seule la chaine \"auto\" est acceptee en "
-                "chaine (recu : {0!r})".format(list_of_coords)
+                "list_of_coords: only the string \"auto\" is accepted "
+                "as a string (received: {0!r})".format(list_of_coords)
             )
         return "auto"
     if isinstance(list_of_coords, dict):
         kind = str(list_of_coords.get("kind", "")).lower()
         if kind not in ("auto", "explicit", "mask", "region", "file"):
             raise ValueError(
-                "description de selection : 'kind' doit valoir auto / "
-                "explicit / mask / region / file (recu : {0!r})".format(kind)
+                "selection description: 'kind' must be auto / "
+                "explicit / mask / region / file (received: {0!r})".format(kind)
             )
         return _jsonable(dict(list_of_coords))
     if not isinstance(list_of_coords, np.ndarray):
@@ -904,20 +923,22 @@ def summarize_list_of_coords(list_of_coords):
     }
 
 
-# --- construction du sidecar ------------------------------------------------
+# --- sidecar construction ------------------------------------------------
 
 def describe_input(path=None, array=None, box=None, normalization="auto",
                    pad_before_compute=0, pad_value=0, dtype=np.uint8):
-    """Bloc ``input`` : ou vient l'image, et dans quel etat exact.
+    """``input`` block: where the image comes from, and in which exact state.
 
-    `array` est l'image **telle que lue du fichier** (avant binarisation et
-    avant bord), 2D ou 3D. Si elle est fournie, la recurrence (box ->
-    binarisation -> caste -> bord) est rejouee ici, et `input.sha256` est
-    l'empreinte du tableau resultat : celle que le kernel a recu.
+    `array` is the image **as read from the file** (before
+    binarization and before padding), 2D or 3D. If provided, the
+    recurrence (box -> binarization -> cast -> padding) is replayed
+    here, and `input.sha256` is the fingerprint of the resulting
+    array: the one the kernel received.
 
-    Si `array` est absent, seul `path` et `file_sha256` sont connus :
-    `input.sha256` est alors **absent** du sidecar, et `verify_run_metadata` le
-    signale comme non verifiable plutot que de mentir.
+    If `array` is absent, only `path` and `file_sha256` are known:
+    `input.sha256` is then **absent** from the sidecar, and
+    `verify_run_metadata` reports it as non-verifiable rather than
+    lying.
     """
     info = {}
     if path is not None:
@@ -937,7 +958,7 @@ def describe_input(path=None, array=None, box=None, normalization="auto",
     cropped = apply_box(np.asarray(array), box)
     if normalization not in BINARY_POLICIES:
         raise ValueError(
-            "normalisation inconnue : {0!r} (attendu : {1})".format(
+            "unknown normalization: {0!r} (expected: {1})".format(
                 normalization, list(BINARY_POLICIES))
         )
     if normalization == "auto":
@@ -960,15 +981,15 @@ def build_run_metadata(parameters=None, input_path=None, input_array=None,
                        pad_before_compute=0, pad_value=0,
                        input_dtype=np.uint8, created_utc=None,
                        environment=None):
-    """Assemble un sidecar complet, pret a etre ecrit.
+    """Assemble a complete sidecar, ready to be written.
 
-    Remplit ce qui est mesurable ici -- `schema`, `created_utc`,
-    `environment`, le bloc `input` -- et ne fait qu recopier `parameters`, dont
-    la cle `list_of_coords` est passee au compacteur
+    Fills what is measurable here -- `schema`, `created_utc`,
+    `environment`, the `input` block -- and merely copies `parameters`,
+    whose `list_of_coords` key is passed through the compactor
     :func:`summarize_list_of_coords`.
 
-    `input_array` est l'image telle que lue (avant binarisation et avant bord) ;
-    sans elle, `input.sha256` ne peut pas etre connu. Voir
+    `input_array` is the image as read (before binarization and before
+    padding); without it, `input.sha256` cannot be known. See
     :func:`describe_input`.
     """
     meta = {
@@ -990,16 +1011,16 @@ def build_run_metadata(parameters=None, input_path=None, input_array=None,
     return meta
 
 
-# --- lecture / ecriture / verification --------------------------------------
+# --- read / write / verify --------------------------------------
 
 def _jsonable(obj):
-    """Recopie JSON-safe : numpy -> python, tuple -> liste, Path -> str.
+    """JSON-safe copy: numpy -> python, tuple -> list, Path -> str.
 
-    Le sidecar doit survivre a un aller-retour `json.dump` / `json.load` sans
-    changer de type : c'est la condition pour que `read_run_metadata(f) == f`
-    vaille. Un `np.int64` ou un `Path` dans les metadonnees leve ici une
-    `TypeError` nommant le chemin fautif, au lieu de produire un fichier que
-    personne ne peut relire.
+    The sidecar must survive a `json.dump` / `json.load` round trip
+    without changing type: that is the condition for
+    `read_run_metadata(f) == f` to hold. An `np.int64` or a `Path`
+    in the metadata raises here a ``TypeError`` naming the faulty
+    path, instead of producing a file nobody can read back.
     """
     if isinstance(obj, dict):
         return {str(key): _jsonable(val) for key, val in obj.items()}
@@ -1014,38 +1035,39 @@ def _jsonable(obj):
     if isinstance(obj, os.PathLike):
         return os.fspath(obj)
     raise TypeError(
-        "metadonnee non serialisable en JSON : {0!r} ({1}). Utiliser un "
-        "scalaire, une liste ou un dict de scalaires.".format(obj, type(obj))
+        "metadata not JSON-serializable: {0!r} ({1}). Use a "
+        "scalar, a list or a dict of scalars.".format(obj, type(obj))
     )
 
 
 def write_run_metadata(output_path, metadata):
-    """Ecrit le sidecar de `output_path` et retourne le chemin ecrit.
+    """Write the sidecar of `output_path` and return the written path.
 
-    Le nom du fichier est impose par la regle unique
-    (``splitext(output_path)[0] + ".json"``) : passer un chemin de sortie plutot
-    que le chemin du JSON evite de desynchroniser les deux.
+    The file name is imposed by the single rule
+    (``splitext(output_path)[0] + ".json"``): passing the output path
+    rather than the JSON path avoids desynchronizing the two.
 
-    Sont ajoutes si absents : `schema`, `created_utc`, `environment`. Sont
-    **exiges** : les blocs `input` et `parameters`. Les deux secrets de cette
-    histoire (l'empreinte de l'image apres bord, et le nombre de voxels de bord)
-    sont dans `input` ; accepter de les omettre rendrait le sidecar
-    decoratif. `outputs` est facultatif : c'est l'appelant qui ecrit les
-    fichiers et qui peut donc connaitre leurs empreintes.
+    Added if absent: `schema`, `created_utc`, `environment`.
+    **Required**: the `input` and `parameters` blocks. The two
+    secrets of this story (the fingerprint of the image after
+    padding, and the number of padding voxels) are in `input`;
+    accepting to omit them would make the sidecar decorative.
+    `outputs` is optional: the caller writes the files and can
+    therefore know their fingerprints.
 
-    L'ecriture est atomique (fichier temporaire puis remplacement) : un
-    processus qui lit le sidecar pendant qu'un autre l'ecrit ne voit jamais un
-    JSON tronque.
+    Writing is atomic (temporary file then replace): a process
+    reading the sidecar while another writes it never sees a
+    truncated JSON.
     """
     info = _jsonable(metadata)
     if not isinstance(info, dict):
         raise ValueError(
-            "metadata doit etre un dict, recu : {0}".format(type(metadata))
+            "metadata must be a dict, received: {0}".format(type(metadata))
         )
 
     if "schema" in info and info["schema"] != METADATA_SCHEMA:
         raise ValueError(
-            "schema {0!r} incompatible avec ce module ({1!r})".format(
+            "schema {0!r} incompatible with this module ({1!r})".format(
                 info["schema"], METADATA_SCHEMA)
         )
     info["schema"] = METADATA_SCHEMA
@@ -1055,9 +1077,9 @@ def write_run_metadata(output_path, metadata):
     missing = [key for key in ("input", "parameters") if key not in info]
     if missing:
         raise ValueError(
-            "sidecar incomplet : bloc(s) {0} absent(s). Utiliser "
-            "build_run_metadata(parameters=..., input_array=...) pour les "
-            "construire.".format(", ".join(missing))
+            "incomplete sidecar: missing block(s) {0}. Use "
+            "build_run_metadata(parameters=..., input_array=...) to "
+            "build them.".format(", ".join(missing))
         )
 
     path = _sidecar_path(output_path)
@@ -1078,67 +1100,70 @@ def _load_json_object(path):
         raw = json.load(handle)
     if not isinstance(raw, dict):
         raise ValueError(
-            "{0!r} ne contient pas un objet JSON mais {1}".format(
+            "{0!r} does not contain a JSON object but {1}".format(
                 os.fspath(path), type(raw).__name__)
         )
     return raw
 
 
 def read_run_metadata(metadata_path):
-    """Lit un sidecar et renvoie son contenu tel quel (dict).
+    """Read a sidecar and return its content as-is (dict).
 
-    Accepte soit le chemin du JSON, soit **le chemin d'une sortie** : dans ce
-    dernier cas la regle de nommage est appliquee (`SCALAR-R2-toto.vtk` ->
-    `SCALAR-R2-toto.json`), ce qui evite d'avoir a choisir.
+    Accepts either the JSON path or **the path of an output**: in the
+    latter case the naming rule is applied
+    (`SCALAR-R2-toto.vtk` -> `SCALAR-R2-toto.json`), which avoids
+    having to choose.
 
-    Leve `ValueError` si le JSON n'est pas un objet, ou si son `schema` n'est pas
-    celui de ce module : un sidecar qu'on ne sait pas interpreter doit le dire,
-    pas etre rendu tel quel.
+    Raises `ValueError` if the JSON is not an object, or if its
+    `schema` is not this module's: a sidecar that cannot be
+    interpreted must say so, not be returned as-is.
     """
     path = _sidecar_path(metadata_path)
     if not os.path.isfile(path):
         raise FileNotFoundError(
-            "sidecar introuvable : {0!r}. Un fichier de sortie doit etre "
-            "accompagne de son JSON (regle : chemin de sortie sans extension + "
-            "{1!r}).".format(path, _METADATA_EXT)
+            "sidecar not found: {0!r}. An output file must be "
+            "accompanied by its JSON (rule: output path without "
+            "extension + {1!r}).".format(path, _METADATA_EXT)
         )
     raw = _load_json_object(path)
     schema = raw.get("schema")
     if schema != METADATA_SCHEMA:
         raise ValueError(
-            "{0!r} : schema {1!r}, incompatible avec {2!r}".format(
+            "{0!r} : schema {1!r}, incompatible with {2!r}".format(
                 path, schema, METADATA_SCHEMA)
         )
     return raw
 
 
 def rebuild_input(metadata, input_path=None):
-    """Rejoue la recurrence d'entree decrite par un sidecar.
+    """Replay the input recurrence described by a sidecar.
 
-    Renvoie le tableau qui a ete (ou aurait ete) envoye au kernel : lecture du
-    fichier, sous-volume `input.box`, binarisation `input.normalization`, caste
-    `input.dtype`, bord de `input.pad_before_compute` voxels de `input.pad_value`.
+    Returns the array that was (or would have been) sent to the
+    kernel: file read, `input.box` sub-volume, `input.normalization`
+    binarization, `input.dtype` cast, padding of `input.pad_before_compute`
+    voxels of `input.pad_value`.
 
-    C'est la fonction qui donne son sens au sidecar : a partir du seul JSON et
-    du fichier d'entree, on reconstruit l'image exacte, donc un appel identique
-    est reproductible. `input_path` par defaut est `input.path` du sidecar.
+    This is the function that gives the sidecar its meaning: from the
+    JSON alone and the input file, the exact image is rebuilt, so an
+    identical call is reproducible. `input_path` defaults to the
+    sidecar's `input.path`.
     """
     meta = (read_run_metadata(metadata) if isinstance(metadata, (str, os.PathLike))
             else metadata)
     if not isinstance(meta, dict):
-        raise ValueError("metadata doit etre un dict ou un chemin de sidecar")
+        raise ValueError("metadata must be a dict or a sidecar path")
     info = meta.get("input")
     if not isinstance(info, dict):
         raise ValueError(
-            "le sidecar ne contient pas de bloc 'input' : l'image d'entree "
-            "n'est pas reconstructible"
+            "the sidecar contains no 'input' block: the input image "
+            "is not reconstructible"
         )
 
     path = input_path if input_path is not None else info.get("path")
     if path is None:
         raise ValueError(
-            "aucun chemin d'image d'entree : passer input_path=... "
-            "explicitement"
+            "no input image path: pass input_path=... "
+            "explicitly"
         )
     arr = read_image(path)
     arr = apply_box(arr, info.get("box"))
@@ -1150,42 +1175,43 @@ def rebuild_input(metadata, input_path=None):
 
 def verify_run_metadata(metadata_path, input_path=None, strict=False,
                         output_paths=None):
-    """Recontrole un sidecar et renvoie un rapport.
+    """Re-check a sidecar and return a report.
 
     Parameters
     ----------
     metadata_path : str or os.PathLike
-        Le sidecar, ou une sortie dont le sidecar est derive.
+        The sidecar, or an output whose sidecar is derived.
     input_path : str or os.PathLike or None
-        Image d'entree a recontroler. Sans elle, seuls les controles qui ne
-        demandent **aucun** fichier ne sont faits (schema, presence des blocs) :
-        le rapport indique alors `skipped > 0` et `checked` tres faible, parce
-        qu'un controle qui ne peut pas echouer ne vaut rien.
+        Input image to re-check. Without it, only the checks that
+        require **no** file are made (schema, presence of the
+        blocks): the report then shows `skipped > 0` and a very low
+        `checked`, because a check that cannot fail is worth nothing.
     strict : bool
-        `False` (defaut) : un controle impossible est enregistre comme *skale*
-        (`ok=None`) et ne fait pas tomber le rapport.
-        `True` : tout controle doit avoir pu etre fait. Un controle skale fait
-        `ok=False`, et un `schema` inconnu leve une `ValueError` au lieu d'etre
-        seulement signale.
+        `False` (default): an impossible check is recorded as *skipped*
+        (`ok=None`) and does not topple the report.
+        `True`: every check must have been possible. A skipped check
+        makes `ok=False`, and an unknown `schema` raises a
+        `ValueError` instead of merely being reported.
     output_paths : dict or None
-        ``{"vector": chemin, "scalar": chemin}`` pour re-hasher les sorties et
-        les comparer aux empreintes enregistrees. Les sorties ne sont relues que
-        si on les demande : c'est le lecteur, gros, qui décide du cout.
+        ``{"vector": path, "scalar": path}`` to re-hash the outputs and
+        compare them against the recorded fingerprints. The outputs are
+        only re-read on demand: it is the reader, bulky, that decides
+        the cost.
 
     Returns
     -------
     dict
         ``{"ok": bool, "checks": [...], "path": str, "checked": int,
-        "skipped": int}``, chaque controle etant
+        "skipped": int}``, each check being
         ``{"name": str, "ok": True | False | None, "detail": str}``.
-        ``ok`` du rapport vaut ``aucun controle en echec`` (et, si `strict`,
-        ``aucun controle skale``).
+        The report's `ok` is ``no check failed`` (and, if `strict`,
+        ``no check skipped``).
 
     Raises
     ------
     ValueError
-        Sidecar illisible, schema inconnu, ou recette d'entree inapplicable --
-        uniquement si `strict=True`.
+        Unreadable sidecar, unknown schema, or inapplicable input
+        recipe -- only if `strict=True`.
     """
     path = _sidecar_path(metadata_path)
     checks = []
@@ -1197,7 +1223,7 @@ def verify_run_metadata(metadata_path, input_path=None, strict=False,
         meta = _load_json_object(path)
     except (OSError, ValueError) as exc:
         if strict:
-            raise ValueError("sidecar illisible {0!r} : {1}".format(path, exc))
+            raise ValueError("unreadable sidecar {0!r} : {1}".format(path, exc))
         record("metadata_readable", False,
                "{0!r} : {1}".format(path, exc))
         return {"ok": False, "checks": checks, "path": path,
@@ -1209,83 +1235,83 @@ def verify_run_metadata(metadata_path, input_path=None, strict=False,
         record("schema", True, schema)
     elif strict:
         raise ValueError(
-            "{0!r} : schema {1!r}, incompatible avec {2!r}".format(
+            "{0!r} : schema {1!r}, incompatible with {2!r}".format(
                 path, schema, METADATA_SCHEMA)
         )
     else:
         record("schema", False,
-               "schema {0!r}, attendu {1!r}".format(schema, METADATA_SCHEMA))
+               "schema {0!r}, expected {1!r}".format(schema, METADATA_SCHEMA))
 
-    # --- blocs obligatoires -------------------------------------------------
+    # --- mandatory blocks -------------------------------------------------
     for block in ("input", "parameters"):
         record("{0}_block".format(block), isinstance(meta.get(block), dict),
                "present" if isinstance(meta.get(block), dict)
-               else "bloc {0!r} absent ou mal type".format(block))
+               else "block {0!r} absent or mis-typed".format(block))
 
     info = meta.get("input") if isinstance(meta.get("input"), dict) else {}
 
-    # --- empreinte de l'image d'entree --------------------------------------
+    # --- input image fingerprint --------------------------------------
     if input_path is None:
         record("input_file_sha256", None,
-               "input_path non fourni : aucune empreinte d'entree recontrolee")
+               "input_path not provided: no input fingerprint re-checked")
         record("input_sha256", None,
-               "input_path non fourni : image d'entree non rejouee")
-        record("input_padded_shape", None, "input_path non fourni")
+               "input_path not provided: input image not replayed")
+        record("input_padded_shape", None, "input_path not provided")
     else:
         expected_file = info.get("file_sha256")
         if not expected_file:
             record("input_file_sha256", None,
-                   "input.file_sha256 absent du sidecar")
+                   "input.file_sha256 absent from the sidecar")
         else:
             try:
                 actual = sha256_file(input_path)
                 record("input_file_sha256", actual == expected_file,
-                       "{0} / attendu {1}".format(actual, expected_file))
+                       "{0} / expected {1}".format(actual, expected_file))
             except OSError as exc:
                 record("input_file_sha256", False, str(exc))
 
         expected = info.get("sha256")
         if not expected:
-            record("input_sha256", None, "input.sha256 absent du sidecar")
-            record("input_padded_shape", None, "input.sha256 absent du sidecar")
+            record("input_sha256", None, "input.sha256 absent from the sidecar")
+            record("input_padded_shape", None, "input.sha256 absent from the sidecar")
         else:
             try:
                 rebuilt = rebuild_input(meta, input_path)
                 actual = image_digest(rebuilt)
                 record("input_sha256", actual == expected,
-                       "{0} / attendu {1} (forme rejouee {2}, "
+                       "{0} / expected {1} (replayed shape {2}, "
                        "pad_before_compute={3})".format(
                            actual, expected, tuple(rebuilt.shape),
                            info.get("pad_before_compute")))
                 expected_shape = info.get("padded_shape") or info.get("shape")
                 if expected_shape is None:
                     record("input_padded_shape", None,
-                           "ni padded_shape ni shape dans le sidecar")
+                           "neither padded_shape nor shape in the sidecar")
                 else:
                     record("input_padded_shape",
                            list(rebuilt.shape) == [int(s) for s in expected_shape],
-                           "{0} / attendu {1}".format(
+                           "{0} / expected {1}".format(
                                list(rebuilt.shape),
                                [int(s) for s in expected_shape]))
             except Exception as exc:
                 record("input_sha256", False,
-                       "image d'entree non rejouable : {0}: {1}".format(
+                       "input image not replayable: {0}: {1}".format(
                            type(exc).__name__, exc))
-                record("input_padded_shape", None, "image non rejouee")
+                record("input_padded_shape", None, "image not replayed")
 
-    # --- sorties ------------------------------------------------------------
+    # --- outputs ------------------------------------------------------------
     outputs = meta.get("outputs")
     if not isinstance(outputs, dict):
-        # Un sidecar peut legitimement ne tracer aucune sortie (c'est le cas de
-        # `build_run_metadata` tant que personne n'a ecrit de champ). Absence
-        # n'est pas une falsification : c'est un controle skale, que `strict`
-        # refuse.
+        # A sidecar may legitimately trace no output (that is the case of
+        # `build_run_metadata` as long as nobody has written a field).
+        # Absence is not a forgery: it is a skipped check, which `strict`
+        # refuses.
         record("outputs_block", None,
-               "bloc 'outputs' absent : aucune sortie n'est tracee dans ce "
+               "'outputs' block absent: no output is traced in this "
                "sidecar")
     elif output_paths is None:
         record("outputs_sha256", None,
-               "output_paths non fourni : sorties non re-hashées")
+               "output_paths not provided: outputs not re-hashed")
     else:
         for role in sorted(outputs):
             out_path = (output_paths.get(role)
@@ -1293,16 +1319,16 @@ def verify_run_metadata(metadata_path, input_path=None, strict=False,
             expected = (outputs[role] or {}).get("sha256")
             if out_path is None:
                 record("outputs_sha256.{0}".format(role), None,
-                       "chemin de sortie {0!r} non fourni".format(role))
+                       "output path {0!r} not provided".format(role))
             elif not expected:
                 record("outputs_sha256.{0}".format(role), None,
-                       "outputs.{0}.sha256 absent du sidecar".format(role))
+                       "outputs.{0}.sha256 absent from the sidecar".format(role))
             else:
                 try:
                     actual = sha256_file(out_path)
                     record("outputs_sha256.{0}".format(role),
                            actual == expected,
-                           "{0} / attendu {1}".format(actual, expected))
+                           "{0} / expected {1}".format(actual, expected))
                 except OSError as exc:
                     record("outputs_sha256.{0}".format(role), False, str(exc))
 
@@ -1318,7 +1344,7 @@ def verify_run_metadata(metadata_path, input_path=None, strict=False,
     }
 
 
-# --- ecriture du champ et de son sidecar en une passe ---------------------
+# --- field writing and its sidecar in a single pass ---------------------
 
 def _write_h5_multi(arrays, path):
     import h5py
@@ -1332,34 +1358,36 @@ def write_orientation_field(path, x, y, z, scalars, metadata=None,
                             vector_dataset="vectors",
                             scalar_dataset="scalars", dtype=None,
                             suffixes=("-vectors", "-scalars")):
-    """Ecrit un champ d'orientations **et** son sidecar d'une seule passe.
+    """Write an orientation field **and** its sidecar in a single pass.
 
-    `path` est le **nom de base** des sorties. La regle de nommage du sidecar
-    s'y applique telle quelle : `splitext(path)[0] + ".json"`.
+    `path` is the **base name** of the outputs. The sidecar naming rule
+    applies as-is: `splitext(path)[0] + ".json"`.
 
-    Deux sorties, donc deux conventions selon le format :
+    Two outputs, hence two conventions depending on the format:
 
-    * `.h5` / `.hdf5` : **un seul fichier**, deux datasets (`vectors`
-      ``(3, nx, ny, nz)`` et `scalars` ``(nx, ny, nz)``). C'est le cas ou le
-      sidecar est le plus utile, puisque le nom de base ne distingue plus rien.
-    * `.vtk`, `.vti`, `.npy` : deux fichiers,
-      ``<base>-vectors<ext>`` et ``<base>-scalars<ext>``, un `VECTORS` et un
-      `SCALARS` comme le veut chaque format.
+    * `.h5` / `.hdf5`: **a single file**, two datasets (`vectors`
+      ``(3, nx, ny, nz)`` and `scalars` ``(nx, ny, nz)``). That is
+      the case where the sidecar is the most useful, since the base
+      name no longer distinguishes anything.
+    * `.vtk`, `.vti`, `.npy`: two files,
+      ``<base>-vectors<ext>`` and ``<base>-scalars<ext>``, a
+      `VECTORS` and a `SCALARS` as each format requires.
 
-    `metadata` : le sidecar. `None` = **aucun sidecar** (le cas `--nometa` de la
-    CLI). Sinon il est complete avec les `outputs` reels -- chemin et SHA256 --
-    puis ecrit par :func:`write_run_metadata`.
+    `metadata`: the sidecar. `None` = **no sidecar** (the CLI's
+    `--nometa` case). Otherwise it is completed with the real
+    `outputs` -- path and SHA256 -- then written by
+    :func:`write_run_metadata`.
 
-    Renvoie ``{"vector": chemin, "scalar": chemin, "metadata": chemin ou None}``.
-    En hdf5, `vector` et `scalar` designent le meme fichier.
+    Returns ``{"vector": path, "scalar": path, "metadata": path or None}``.
+    In hdf5, `vector` and `scalar` designate the same file.
     """
     ext = _extension(path)
     comps = _as_vector_triplet(x, y, z)
     scalar_arr = _as_scalar_array(np.asarray(scalars))
     if comps[0].shape != scalar_arr.shape:
         raise ValueError(
-            "le champ vecteur et le champ scalaire doivent avoir la meme forme "
-            "; recu : vecteur {0}, scalaire {1}".format(
+            "the vector field and the scalar field must have the same shape "
+            "; received: vector {0}, scalar {1}".format(
                 comps[0].shape, scalar_arr.shape)
         )
     if dtype is not None:
@@ -1401,7 +1429,7 @@ def write_orientation_field(path, x, y, z, scalars, metadata=None,
     missing = [key for key in ("input", "parameters") if key not in meta]
     if missing:
         raise ValueError(
-            "sidecar incomplet : bloc(s) {0} absent(s). Utiliser "
+            "incomplete sidecar: missing block(s) {0}. Use "
             "build_run_metadata(parameters=..., input_array=...).".format(
                 ", ".join(missing))
         )
@@ -1410,32 +1438,33 @@ def write_orientation_field(path, x, y, z, scalars, metadata=None,
 
 
 # ---------------------------------------------------------------------------
-# Compatibilite ascendante -- les wrappers fins
+# Backward compatibility -- the thin wrappers
 #
-# Chacune delegue a l'API ci-dessus. Les seules exceptions, documentees dans
-# docs/API.md, sont :
-#   * `vtk_to_png` : `scipy.misc` supprime, `PIL` seul ;
-#   * `numpy_to_vtk` / `numpy_vector_field_to_vtk` : `tvtk` -> `vtk`, donc
-#     l'objet renvoye sans `filename` est un `vtk.vtkImageData` ;
-#   * `save_as_hdf5` : conserve l'ajout automatique de `.h5` quand le nom n'en
-#     a pas (appele par `pymiam.analysis.granulo` avec `splitext(output)[0]`) ;
-#   * `load_hdf5` : `dataset=None` ne veut plus dire « le premier dans l'ordre
-#     des cles » mais « l'unique dataset » (voir `_h5_dataset_name`).
+# Each one delegates to the API above. The only exceptions, documented in
+# docs/API.md, are:
+#   * `vtk_to_png`: `scipy.misc` removed, `PIL` alone;
+#   * `numpy_to_vtk` / `numpy_vector_field_to_vtk`: `tvtk` -> `vtk`, so
+#     the returned object without `filename` is a `vtk.vtkImageData`;
+#   * `save_as_hdf5`: keeps the automatic `.h5` appending when the name has
+#     none (called by `pymiam.analysis.granulo` with `splitext(output)[0]`);
+#   * `load_hdf5`: `dataset=None` no longer means "the first in key order"
+#     but "the unique dataset" (see `_h5_dataset_name`).
 # ---------------------------------------------------------------------------
 
 def vtk_to_png(vtkfile, filename=None, mult=1):
-    """Sauvegarde une image vtk en PNG, en ecrasant la 3e dimension.
+    """Save a vtk image as PNG, squeezing the 3rd dimension.
 
-    `scipy.misc` n'est plus importe : il a ete retire de scipy (>= 1.12) et
-    n'était de toute facon pas utilise ici -- seuls `vtk` et `PIL` l'etaient.
+    `scipy.misc` is not imported anymore: it was removed from scipy
+    (>= 1.12) and was not used here anyway -- only `vtk` and `PIL`
+    were.
     """
     from PIL import Image
 
     array = vtk_file_to_numpy(vtkfile).squeeze()
     if array.ndim != 2:
         raise ValueError(
-            "vtk_to_png attend une image 2D apres squeeze ; {0!r} donne la "
-            "forme {1} (utiliser un sous-volume)".format(vtkfile, array.shape)
+            "vtk_to_png expects a 2D image after squeeze; {0!r} gives "
+            "shape {1} (use a sub-volume)".format(vtkfile, array.shape)
         )
     image = Image.fromarray(np.asarray(array * mult))
 
@@ -1446,40 +1475,41 @@ def vtk_to_png(vtkfile, filename=None, mult=1):
 
 
 def vtk_vectors_to_numpy(filename):
-    """Enveloppe historique : ``read_vector_field(filename)``."""
+    """Historical wrapper: ``read_vector_field(filename)``."""
     return read_vector_field(filename)
 
 
 def vtk_to_numpy(vtki):
-    """Enveloppe historique : SCALARS d'un objet vtkImage -> ndarray 3D.
+    """Historical wrapper: SCALARS of a vtkImage -> 3D ndarray.
 
-    L'ancien code faisait `print("OK")` a chaque appel ; imprime des centaines
-    de milliers de lignes sur un gros volume.
+    The old code did `print("OK")` on every call; that printed hundreds
+    of thousands of lines on a large volume.
     """
     return _vtk_scalar_to_numpy(vtki)
 
 
 def vtk_file_to_numpy(filename):
-    """Enveloppe historique : ``read_image(filename)``."""
+    """Historical wrapper: ``read_image(filename)``."""
     return read_image(filename)
 
 
 def load_hdf5(filename):
-    """Enveloppe historique : ``read_scalar_field(filename)``.
+    """Historical wrapper: ``read_scalar_field(filename)``.
 
-    Le py2 renvoyait « le premier dataset dans l'ordre des cles » ; l'ordre des
-    cles hdf5 n'etant pas l'ordre de creation, c'etait faux des qu'un fichier
-    en avait deux. `dataset=None` signifie maintenant « l'unique dataset » et
-    leve une `ValueError` sinon.
+    The py2 returned "the first dataset in key order"; since hdf5 key
+    order is not creation order, that was wrong as soon as a file had
+    two. `dataset=None` now means "the unique dataset" and raises a
+    `ValueError` otherwise.
     """
     return read_scalar_field(filename)
 
 
 def save_as_hdf5(i, filename, datasetname="data"):
-    """Enveloppe historique : ``write_image(i, filename, datasetname)``.
+    """Historical wrapper: ``write_image(i, filename, datasetname)``.
 
-    Comme le py2, un nom sans extension hdf5 recoit `.h5` : c'est utilise par
-    `pymiam.analysis.granulo`, qui passe `os.path.splitext(output)[0]`.
+    As in py2, a name without an hdf5 extension gets `.h5`: this is
+    used by `pymiam.analysis.granulo`, which passes
+    `os.path.splitext(output)[0]`.
     """
     if _is_hdf5(filename):
         outputname = filename
@@ -1490,7 +1520,7 @@ def save_as_hdf5(i, filename, datasetname="data"):
 
 
 def save_ma_as_hdf5(array, filename):
-    """Ecrit un masked array dans deux datasets (`data` et `mask`)."""
+    """Write a masked array into two datasets (`data` and `mask`)."""
     import h5py
 
     if not _is_hdf5(filename):
@@ -1502,9 +1532,9 @@ def save_ma_as_hdf5(array, filename):
 
 
 def load_ma_from_hdf5(filename):
-    """Relit un fichier ecrit par :func:`save_ma_as_hdf5`.
+    """Read back a file written by :func:`save_ma_as_hdf5`.
 
-    Le fichier est maintenant ferme (le py2 laissait le `h5py.File` ouvert).
+    The file is now closed (py2 left the `h5py.File` open).
     """
     import h5py
 
@@ -1517,18 +1547,19 @@ def load_ma_from_hdf5(filename):
 
 
 def load_raw(filename, data_type, dims, byteswap=False):
-    """Lit un fichier binaire brut et renvoie un ndarray ``(nx, ny, nz)``.
+    """Read a raw binary file and return an ``(nx, ny, nz)`` ndarray.
 
-    dims : tuple/list/array des dimensions de l'image.
-    data_type : un `dtype` numpy (`np.dtype(...)`, `"uint8"`, ...). Le py2
-        documentait `np.sctypeDict`, supprime dans numpy 2 ; `np.dtype` le
-        remplace et fait le meme travail.
+    dims : tuple/list/array of the image dimensions.
+    data_type : a numpy `dtype` (`np.dtype(...)`, `"uint8"`, ...). The py2
+        documented `np.sctypeDict`, removed in numpy 2; `np.dtype`
+        replaces it and does the same job.
 
-    ATTENTION a l'ordre : le tampon brut est lu en **x-fastest**
-    (``p = i + nx*j + nx*ny*k``), c'est-a-dire en ordre column-major du tableau
-    numpy et non en ordre C. Un fichier ecrit par `np.save` n'est donc **pas**
-    lisible par cette fonction ; il faut `arr.transpose().ravel().tofile(...)`.
-    C'est la convention historique de cette fonction, inchangee depuis le py2.
+    ATTENTION to the order: the raw buffer is read **x-fastest**
+    (``p = i + nx*j + nx*ny*k``), i.e. column-major of the numpy
+    array and not C order. A file written by `np.save` is therefore
+    **not** readable by this function; use
+    `arr.transpose().ravel().tofile(...)`. This is the historical
+    convention of this function, unchanged since py2.
     """
     with open(filename, "rb") as f:
         im = np.fromfile(f, dtype=np.dtype(data_type))
@@ -1543,11 +1574,12 @@ def load_raw(filename, data_type, dims, byteswap=False):
 
 
 def numpy_vector_field_to_vtk(x, y, z, filename=None, xml=True):
-    """Ecrit un champ vecteur dans un fichier vtk (enveloppe historique).
+    """Write a vector field to a vtk file (historical wrapper).
 
-    `tvtk` n'etait plus installe ni maintenu : reecrit sur `vtk`. Sans
-    `filename`, renvoie un **`vtk.vtkImageData`** la ou le py2 renvoyait un
-    `tvtk.StructuredPoints`. L'extension prime sur `xml`, comme dans le py2.
+    `tvtx` was no longer installed nor maintained: rewritten on `vtk`.
+    Without `filename`, returns a **`vtk.vtkImageData`** where py2
+    returned a `tvtk.StructuredPoints`. The extension takes precedence
+    over `xml`, as in py2.
     """
     if filename is None:
         return _make_vector_image_data(x, y, z)
@@ -1558,10 +1590,11 @@ def numpy_vector_field_to_vtk(x, y, z, filename=None, xml=True):
 
 
 def numpy_to_vtk(data, filename=None, xml=True):
-    """Ecrit un scalaire dans un fichier vtk (enveloppe historique).
+    """Write a scalar to a vtk file (historical wrapper).
 
-    Reecrit sur `vtk` (`tvtk` n'est plus installe ni maintenu). Sans
-    `filename`, renvoie un **`vtk.vtkImageData`**. L'extension prime sur `xml`.
+    Rewritten on `vtk` (`tvtk` no longer installed nor maintained).
+    Without `filename`, returns a **`vtk.vtkImageData`**. The extension
+    takes precedence over `xml`.
     """
     if filename is None:
         return _make_scalar_image_data(data)
@@ -1572,7 +1605,7 @@ def numpy_to_vtk(data, filename=None, xml=True):
 
 
 def _make_vector_image_data(x, y, z):
-    """Construit un vtkImageData portant des VECTORS, sans ecrire le fichier."""
+    """Build a vtkImageData carrying VECTORS, without writing the file."""
     import vtk
     import vtk.util.numpy_support as VN
 
@@ -1587,7 +1620,7 @@ def _make_vector_image_data(x, y, z):
 
 
 def _make_scalar_image_data(data):
-    """Construit un vtkImageData portant des SCALARS, sans ecrire le fichier."""
+    """Build a vtkImageData carrying SCALARS, without writing the file."""
     import vtk
     import vtk.util.numpy_support as VN
 
@@ -1601,23 +1634,23 @@ def _make_scalar_image_data(data):
 
 
 def open_image(filename):
-    """Enveloppe historique : ``read_image(filename)``."""
+    """Historical wrapper: ``read_image(filename)``."""
     return read_image(filename)
 
 
 def save_image(image, filename):
-    """Enveloppe historique : ``write_image(image, filename)``.
+    """Historical wrapper: ``write_image(image, filename)``.
 
-    Le chemin PIL de l'ancien code (`.png` et tout format inconnu) a disparu :
-    il n'y a plus de `print("Unrecognized file extension")` suivi d'un
-    `UnboundLocalError`, il y a une `ValueError` qui liste les extensions
-    acceptees. Un scalaire 2D est toujours promu en 3D.
+    The old code's PIL path (`.png` and any unknown format) is gone:
+    there is no more `print("Unrecognized file extension")` followed
+    by an `UnboundLocalError`, there is a `ValueError` listing the
+    accepted extensions. A 2D scalar is still promoted to 3D.
     """
     return write_image(np.asarray(image), filename, "data")
 
 
 # ---------------------------------------------------------------------------
-# itk -- conserve tel quel, la conversion VTK -> itk reste non testee
+# itk -- kept as-is, the VTK -> itk conversion remains untested
 # ---------------------------------------------------------------------------
 
 #~ def itk_image_type(type, dims):
@@ -1626,7 +1659,7 @@ def save_image(image, filename):
 #~ return itk.Image[type_dict[type], dims]
 #~
 #~ def vtkf_to_itk(filename, type='UC', dims=3):
-#~ """Pour ouvrir un fichier vtk et le convertir en image itk - type par défaut : unsigned char, 3 dimensions"""
+#~ """Open a vtk file and convert it to an itk image - default type: unsigned char, 3 dimensions"""
 #~ import itk
 #~ image_type = itk_image_type(type, dims)
 #~ importer = itk.ImageFileReader[image_type].New()

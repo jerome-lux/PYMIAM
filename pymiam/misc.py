@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 #
-#       sans titre.py
+#       untitled.py
 #
 #       Copyright 2011 jlux <jlux@tohubohus>
 #
@@ -36,8 +36,9 @@ def extract_vol_from_raw(ifilename,
                          zmin=0,
                          zmax=None,
                          lowmem=False):
-    """Extraction d'un sous volume d'une image raw. nx,ny,nz sont les nombres de voxels dans chaque directions
-    Retourne un numpy array du même type que data_type"""
+    """Extract a sub-volume of a raw image. nx, ny, nz are the
+    numbers of voxels in each direction.
+    Returns a numpy array of the same type as data_type"""
 
     if xmax is None:
         xmax = nx
@@ -65,7 +66,8 @@ def extract_vol_from_raw(ifilename,
 
         x_offset = xmin * nbytes
         y_offset = ymin * nx * nbytes
-        z_offset = zmin * nx * ny * nbytes  #slices à passer avant le début de la lecture
+        z_offset = zmin * nx * ny * nbytes  # slices to skip
+        # before the start of the read
         for z in range(zmax - zmin):
             for y in range(ymax - ymin):
                 raw_image.seek(z_offset + z * nx * ny * nbytes + y_offset + y * nx * nbytes + x_offset)

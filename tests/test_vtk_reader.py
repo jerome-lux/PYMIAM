@@ -37,8 +37,8 @@ def sha256(path):
 
 
 def test_goldens_match_their_sha256_manifest(data_dir, sha256sums_path):
-    """The copies must be byte identical to the Python-2 archive."""
-    assert os.path.isfile(sha256sums_path), "manifeste SHA256SUMS.txt absent"
+    """The copies must be byte identical to the reference archive."""
+    assert os.path.isfile(sha256sums_path), "SHA256SUMS.txt manifest absent"
     expected = {}
     with open(sha256sums_path, "r") as fh:
         for line in fh:
@@ -47,7 +47,7 @@ def test_goldens_match_their_sha256_manifest(data_dir, sha256sums_path):
                 continue
             digest, name = line.split(None, 1)
             expected[name.strip().lstrip("*")] = digest
-    assert len(expected) == 5, "le manifeste doit lister les 5 goldens"
+    assert len(expected) == 5, "the manifest must list the 5 goldens"
     for name, digest in sorted(expected.items()):
         got = sha256(os.path.join(data_dir, name))
         assert got == digest, "%s : SHA256 %s != manifeste %s" % (name, got, digest)
@@ -110,13 +110,13 @@ def test_payload_is_big_endian(data_dir):
     assert raw[off : off + 4] != b"\x00\x00\x00\x00"
     assert np.frombuffer(raw[off : off + 4], dtype=">f4")[0] != \
         np.frombuffer(raw[off : off + 4], dtype="<f4")[0], (
-        "les octets ne seraient pas big endian")
+        "the bytes would not be big endian")
 
     # -- global screen ------------------------------------------------------
-    assert np.isfinite(big).all(), "le payload big endian n'est pas fini"
+    assert np.isfinite(big).all(), "the big endian payload is not finite"
     assert not np.isfinite(np.frombuffer(payload, dtype="<f4")).all(), (
-        "le payload serait aussi fini en little endian : la preuve locale "
-        "ci-dessus est la seule discriminate")
+        "the payload would be finite in little endian too: the local proof "
+        "above is the only discriminating one")
     other = VR.read_vtk(path)
     assert np.isfinite(other).all()
 
@@ -126,7 +126,7 @@ def test_lookup_table_is_recovered_for_the_scalar_files(data_dir):
                  "SCALAR-R2-SMOOTHED-FILLED-PM5S-Etat0-100x100x100.vtk"):
         h = VR.read_vtk_header(os.path.join(data_dir, name))
         assert h.lookup_table_name == "lookup_table"
-        assert len(h.lookup_table) == 1024, "256 entrees RGBA attendues"
+        assert len(h.lookup_table) == 1024, "256 RGBA entries expected"
 
 
 def test_truncated_payload_raises_an_explicit_error(tmp_path):
@@ -161,10 +161,12 @@ def test_input_image_is_a_binary_segmentation_with_a_null_background(data_dir):
     assert img.shape == GOLDEN_SHAPE
     assert img.dtype == np.uint8
     values = np.unique(img)
-    assert set(values.tolist()) <= {0, 1}, "image inattendue: %r" % (values,)
-    assert values.tolist() == [0, 1], "l'image doit avoir un fond nul ET un objet > 0"
+    assert set(values.tolist()) <= {0, 1}, "unexpected image: %r" % (values,)
+    assert values.tolist() == [0, 1], ("the image must have a null background "
+                                      "AND an object > 0")
     obj = img > 0
-    assert 0.01 < obj.mean() < 0.99, "fraction d'objet abberrante: %.4f" % obj.mean()
+    assert 0.01 < obj.mean() < 0.99, ("aberrant object fraction: %.4f"
+                                      % obj.mean())
     assert int(obj.sum()) == 78722
 
 
@@ -196,7 +198,7 @@ def test_vector_goldens_are_unit_vectors_on_the_object(data_dir):
         assert np.all(n[~obj] == 0.0)
         assert np.isfinite(v).all()
         nz = n[obj] > 0.5
-        assert np.abs(n[obj][nz] - 1.0).max() < 1e-6, "vecteurs non unitaires"
+        assert np.abs(n[obj][nz] - 1.0).max() < 1e-6, "vectors not unit"
 
 
 def test_reading_in_F_order_preserves_the_logical_array(data_dir):
@@ -205,7 +207,8 @@ def test_reading_in_F_order_preserves_the_logical_array(data_dir):
     f = VR.read_vtk(path, order="F")
     assert not c.flags["F_CONTIGUOUS"] and c.flags["C_CONTIGUOUS"]
     assert f.flags["F_CONTIGUOUS"]
-    assert np.array_equal(c, f), "l'ordre memoire ne doit pas changer le tableau logique"
+    assert np.array_equal(c, f), ("the memory order must not change the "
+                                  "logical array")
 
 
 # --------------------------------------------------------------------------
@@ -221,7 +224,7 @@ def test_reading_in_F_order_preserves_the_logical_array(data_dir):
     "VEC-R2-SMOOTHED-FILLED-PM5S-Etat0-100x100x100.vtk",
 ])
 def test_roundtrip_reproduces_the_reference_file_byte_for_byte(data_dir, tmp_path, name):
-    """read -> write -> read must give back the *same octets*.
+    """read -> write -> read must give back the *same bytes*.
 
     This is what pins the Fortran ordering down: any other convention produces a
     different payload, hence a different SHA256.
@@ -239,7 +242,8 @@ def test_roundtrip_reproduces_the_reference_file_byte_for_byte(data_dir, tmp_pat
     )
 
     assert dst.stat().st_size == os.path.getsize(src)
-    assert sha256(str(dst)) == sha256(src), "le fichier reecrit n'est pas identique"
+    assert sha256(str(dst)) == sha256(src), ("the rewritten file is not "
+                                             "identical")
 
     again = VR.read_vtk(str(dst), dtype=None)
     assert again.dtype == arr.dtype and again.shape == arr.shape
@@ -259,7 +263,8 @@ def test_a_c_order_reader_would_produce_a_different_file(data_dir, tmp_path):
                         name="scalars", lookup_table=None)
     assert sha256(str(wrong)) != sha256(src)
     back = VR.read_vtk(str(wrong), dtype=np.uint8)
-    assert np.array_equal(back, arr.T), "l'inversion doit etre fidele mais transposee"
+    assert np.array_equal(back, arr.T), ("the transposition must be faithful "
+                                         "but transposed")
     assert not np.array_equal(back, arr)
 
 

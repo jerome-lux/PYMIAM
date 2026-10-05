@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 #
-#       sans titre.py
+#       untitled.py
 #
 #       Copyright 2011 jlux <jlux@tohubohus>
 #
@@ -34,7 +34,8 @@ os.environ['ETS_TOOLKIT'] = 'qt4'
 #Local import
 from .io import vtk_file_to_numpy
 
-"""Collection de fonctions utiles pour la visualisation, la conversion et le filtrage d'images VTK, itk et sous forme de numpy array"""
+"""Collection of functions for visualizing, converting and
+filtering VTK and ITK images, and numpy arrays"""
 
 
 
@@ -57,7 +58,8 @@ def view_file(vtkfile, mode='plane',low_t=1,high_t=None):
 
 def view(data, mode='plane',low_t=1,high_t=None,colormap='black-white'):
 
-    """Création du pipeline à partir de l'image data (permet de visualiser en mode interactif sous ipython) """
+    """Build the pipeline from the data image (interactive
+    visualization inside ipython)"""
 
     from mayavi import mlab
 
@@ -87,7 +89,8 @@ def view(data, mode='plane',low_t=1,high_t=None,colormap='black-white'):
             #mlab.contour3d(scalars,contours=10)
             vol=mlab.pipeline.volume(scalars)
             from tvtk.util.ctf import PiecewiseFunction
-            #Par défaut on impoise un gradient d'opacité entre le min et le max de l'image.
+            # By default an opacity gradient is imposed between
+            # the min and the max of the image.
             otf = PiecewiseFunction()
             otf.add_point(data.min(), 0)
             otf.add_point(data.max(),1)
@@ -105,7 +108,8 @@ def view(data, mode='plane',low_t=1,high_t=None,colormap='black-white'):
     elif mode=='cube':
         scalars=mlab.pipeline.scalar_field(data)
         #~ engine.add_source(scalars)
-        #Threshold nécessaire sinon tous les pixels vont être rendus...
+        # Threshold needed, otherwise all the pixels would be
+        # rendered...
         if high_t:
             t=mlab.pipeline.threshold(scalars,low=low_t,up=high_t)
         else:

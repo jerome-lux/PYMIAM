@@ -30,7 +30,7 @@ Two things live here, and both are deliberately free of any dependency on
    Comparing x/y/z component by component is **forbidden**: ``np.linalg.eig``
    does not fix the sign of an eigenvector, so a perfectly faithful port
    produces a ``VEC-R2`` with globally flipped signs and would be reported as
-   broken.  :func:`forbidden_componentwise_comparison_fails_on_sign_flip`
+   broken.  ``test_sign_flip_is_tolerated_but_componentwise_allclose_is_not``
    in ``test_harness_mechanics.py`` demonstrates exactly that trap.
 
    Comparisons are always restricted to ``img > 0``.  The background is zero on
@@ -70,14 +70,15 @@ __all__ = [
 # frozen contract
 # --------------------------------------------------------------------------
 
-#: Path the frozen API contract names.  Kept first so that, once the module is
-#: moved out of ``TODOconvert_from27_to_3``, it wins without touching a test.
+#: Path of the frozen API contract.  The single place the module is looked for.
 DEFAULT_IMPL_MODULE_PATH = "pymiam.local_orientations"
 
-#: Every place the ported module has legitimately lived during the migration.
+#: Every module path that may hold the implementation.  Only the contract path
+#: exists: the module has been moved out of its former location and the archive
+#: that remains does not carry it, so listing the old path would make the probe
+#: report a second, permanently missing candidate.
 CANDIDATE_MODULE_PATHS = (
     "pymiam.local_orientations",
-    "pymiam.TODOconvert_from27_to_3.local_orientations",
 )
 
 #: relative tolerance for scalars.  The goldens are float32 on disk.
@@ -165,9 +166,9 @@ def probe_local_orientation_field():
     except BaseException as exc:  # noqa: BLE001 - we want to report anything
         return ImportStatus(
             state="package_unimportable",
-            reason=("le paquet `pymiam` ne s'importe pas (%s: %s%s) -- "
-                    "c'est un probleme d'import de paquet, pas du port de "
-                    "local_orientations"
+            reason=("the `pymiam` package itself does not import (%s: %s%s) -- "
+                    "this is a package import problem, not a "
+                    "local_orientations port problem"
                     % (type(exc).__name__, exc,
                        (" -> " + _deepest_pymiam_frame(exc)) if _deepest_pymiam_frame(exc) else "")),
             exc_type=type(exc).__name__,
@@ -186,8 +187,9 @@ def probe_local_orientation_field():
                 # a *dependency* of the sub-module is missing, not the module
                 return ImportStatus(
                     state="submodule_broken",
-                    reason=("`%s` s'importe mais une de ses dependances "
-                            "manque (%s: %s)" % (path, type(exc).__name__, exc)),
+                    reason=("`%s` imports but one of its dependencies is "
+                            "missing (%s: %s)"
+                            % (path, type(exc).__name__, exc)),
                     module_path=path, exc_type=type(exc).__name__,
                     exc_msg=str(exc), frame=_deepest_pymiam_frame(exc), tried=seen,
                 )
@@ -195,7 +197,7 @@ def probe_local_orientation_field():
         except BaseException as exc:  # noqa: BLE001
             return ImportStatus(
                 state="submodule_broken",
-                reason=("`%s` leve %s: %s%s"
+                reason=("`%s` raises %s: %s%s"
                         % (path, type(exc).__name__, exc,
                            (" -> " + _deepest_pymiam_frame(exc)) if _deepest_pymiam_frame(exc) else "")),
                 module_path=path, exc_type=type(exc).__name__,
@@ -206,8 +208,8 @@ def probe_local_orientation_field():
         if fn is None:
             return ImportStatus(
                 state="symbol_missing",
-                reason=("`%s` s'importe mais n'exporte pas "
-                        "`local_orientation_field` (noms publics: %s)"
+                reason=("`%s` imports but does not export "
+                        "`local_orientation_field` (public names: %s)"
                         % (path, sorted(n for n in vars(mod) if not n.startswith("_"))[:12])),
                 module_path=path, tried=seen,
             )
@@ -219,8 +221,8 @@ def probe_local_orientation_field():
 
     return ImportStatus(
         state="submodule_missing",
-        reason=("le paquet `pymiam` s'importe mais aucun sous-module parmi %s "
-                "n'existe (le module n'est pas encore porte / deplace)"
+        reason=("the `pymiam` package imports but the sub-module does not exist "
+                "among %s (it has not been ported / moved yet)"
                 % (", ".join(repr(p) for p in seen),)),
         tried=seen,
     )
@@ -307,7 +309,7 @@ def absolute_cosine(a, b, mask=None):
         voxels **of the mask** where one of the two vectors is null -- such a
         voxel carries no direction and must not be scored.  ``.outside_mask``
         counts the background voxels, which are excluded on purpose.  The two
-        counts are kept apart: conflating them made "5 voxels skippees" look
+        counts are kept apart: conflating them made "5 voxels skipped" look
         like "1453".
         The result also unpacks as the historical ``(cos, skipped)`` pair.
     """
@@ -376,7 +378,7 @@ class FieldComparison(object):
         self.ok = bool(scalar.ok and vector.ok)
 
     def summary(self):
-        return ("scalaires: %r | vecteurs: %r" % (self.scalar, self.vector))
+        return ("scalars: %r | vectors: %r" % (self.scalar, self.vector))
 
     def __repr__(self):  # pragma: no cover
         return "FieldComparison(ok=%s, %s)" % (self.ok, self.summary())

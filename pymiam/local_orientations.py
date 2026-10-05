@@ -21,217 +21,76 @@
 #       MA 02110-1301, USA.
 
 """
-Champ d'orientations locales -- port Python 3 + numba du fichier Python 2 +
-weave `directional_analysis_shared_array_1.0.py` (identique octet pour octet au
-fichier migre, sha256 91d71566...5353).
+Local orientation field of a 3-D binary image.
 
-JALON A = port fidele + `prange`. Le solveur symetrique 3x3 analytique qui
-remplacera l'appel a `eigh` par voxel est le jalon B, pas fait ici.
+For every voxel of the object, the module marches along a set of
+`n_dir` unit directions, builds the orientation tensor of the
+endpoint cloud, diagonalizes it, and writes the eigenvector of rank
+`rank` into a vector field, plus a scalar chosen by `mode`.
 
-weave est mort (0.53.11, aucun support py3.12+/Windows) : les trois blocs
-`inline()` ont ete reecrits a la main en numba. Le `multiprocessing.Pool` et le
-tableau partage `ctypes` ont ete supprimes : en `spawn` (Windows) les globales
-du parent n'etaient pas heritees dans les workers, donc le code etait cassé.
+Public API (the frozen contract is `docs/API.md`):
 
-Choix structurant : `fastmath=False` sur tous les decorateurs. `fastmath` autorise
-LLVM a reordonner les operations flottantes et casse la reproductibilite, ce qui
-est inacceptable ici (le but est l'identite numerique avec le py2).
+* `local_orientation_field` -- the vector field (x, y, z) and the
+  scalar field, with optional smoothing;
+* `anisotropy_field` -- the anisotropy map
+  (lambda_max - lambda_mid) / (lambda_max + lambda_mid), no
+  smoothing;
+* `eigen_orientation_field` -- the full eigensystem (three
+  eigenvalues and three eigenvectors per voxel), no smoothing.
 
-Lissage : le py2 faisait UNE passe de Gauss-Seidel (lecture et ecriture de x/y/z
-dans le meme champ), donc non reproductible d'un `parallel=True` a l'autre. La
-passe est ici decoupee en deux etages separes par une barrier implicite : un
-Jacobi a double tampon (reproductible par construction) puis un calcul de
-`scalars` qui ne fait aucune lecture croisee. Le parametre `smooth_iter` permet
-de repasser plusieurs fois le premier etage en ping-pong.
+Design choices that constrain the implementation:
 
-Vocabulaire du scalaire : `radius` ne dit plus que **quelle grandeur**
-(`length`, `average`, `eigenval`, `anisotropy`) ; `rank` est le **seul**
-bouton « quel axe », et tous les modes le respectent. L'ancien
-`smooth_radius_mode` est supprime : c'est `radius` qui s'applique aux deux
-passes. Les anciens `radius='min'` / `'max'` etait `length` avec un axe code
-en dur ; ils lèvent une `ValueError` qui propose `rank=0` / `rank=1`. Avec
-`rank=2`, `length` et `average` sont **identiques bit a bit** a ce qu'ils
-etaient avant le refactor. Voir `docs/API.md` §3 et §4.7.
-
-Stockage float32, arithmetique float64 : `x/y/z/scalars` et le snapshot
-`x1/y1/z1` sont alloues en `dtype` (float32 par defaut), mais toute la
-geometrie (pas de marche, tenseur, `eigh`, alignement par signe) reste float64
-et n'est castee qu'a l'ecriture, explicitement (`np.float64(...)` au site
-d'ecriture). Le pic memoire passe de 56 a 28 octets/voxel, soit 7.5 Go -> 3.75
-Go en 512^3, pour une quantisation de ~6e-8 en relatif -- deja presente dans
-les goldens, qui sont stockes en float32. Voir `docs/API.md` sections 4 et 8.
-
-Le contrat d'API public est fige et documente dans `docs/API.md`.
+* `fastmath=False` on every `njit`: `fastmath` lets LLVM reorder
+  floating-point operations and would break reproducibility, which
+  is the point of the module.
+* The smoothing is a Jacobi pass with a double buffer: the field
+  pass reads a frozen snapshot and writes a second array, so the
+  result is independent of the traversal order by construction,
+  and `parallel=True` (prange) is bit-identical to serial.
+* Storage is `dtype` (float32 by default) but all geometry -- ray
+  march, tensor, `eigh` -- runs in float64 and is cast only on
+  write: 28 bytes per voxel at the peak instead of 56.
 """
-
-from __future__ import division
 
 import argparse
 import os
 import time
-import warnings
 
 import numpy as np
 from numba import njit, prange
 
-pi = np.pi
-
-# multiprocessing.cpu_count() -> os.cpu_count() : le Pool a disparu, mais le
-# nom est garde pour compatibilite avec le code appelant.
-NCPU = os.cpu_count()
-
-# Modes numeriques -> codes entiers. numba n'accepte pas les chaines en
-# nopython ; la conversion est faite ici, hors du code compile.
+# Numeric modes -> integer codes. numba does not accept strings in
+# nopython mode; the conversion happens here, outside the compiled
+# code.
 #
-# Le mode ne dit plus QUE la grandeur calculee. L'axe est toujours choisi par
-# `rank`, y compris pour les modes geometriques : c'est le point du refactor.
-RADIUS_CODES = {
-    "length": 0,       # demi-distance moyenne le long de u_rank
-    "average": 1,      # rayon moyen d'Altendorf dans le plan ⟂ u_rank
-    "eigenval": 2,     # lambda_rank
-    "anisotropy": 3,   # (lambda2 - lambda1) / (lambda2 + lambda1)
-}
-
-#: Modes de `radius` supprimes, et le `rank` qui les remplace exactement.
-#:
-#: `min`, `max` et `length` etaient **le meme algorithme** applique a un axe
-#: different : `_march_half_chords` puis `(l+ + l-)/2`, avec des indices codes
-#: en dur qui ignoraient `rank` (`min` -> `eigenvec[:, 0]`, `max` ->
-#: `eigenvec[:, 1]`, `length` -> `eigenvec[:, 2]`). Ce sont trois valeurs de
-#: `rank` deguisees en trois modes.
-#:
-#: Ils sont supprimes, et le silent est pire que l'erreur : un utilisateur qui
-#: ecrivait `radius='max'` croirait avoir change d'axe alors qu'il aurait
-#: obtenu exactement le meme champ.
-REMOVED_RADIUS_AXES = {
-    "min": 0,
-    "max": 1,
-}
-
-#: Modes de l'ancien `smooth_radius_mode` supprimes **sans equivalent**.
-#:
-#: `maxlength` / `minlength` prenaient le plus long / le plus court des deux
-#: **COTES** de la corde, c'est-a-dire des longueurs de segment -- pas un axe,
-#: pas une valeur propre. Aucun mode de `radius` ne les produit, et `rank` ne
-#: peut pas les exprimer. Les mapper sur `min` / `max` serait un contresens :
-#: dans un volume anisotrope, « le plus petit axe » et « le cote le plus
-#: court » n'ont aucun rapport. Ils sont donc refuses explicitement.
-REMOVED_CHORD_SIDE_MODES = ("maxlength", "minlength")
-
-
-def _removed_axis_message(radius, rank_replacement):
-    """Message d'erreur pour `radius='min'` / `radius='max'`."""
-    return (
-        "radius={0!r} est supprime. Ce mode etait la demi-distance moyenne le "
-        "long de eigenvec[:, {1}] -- c'est-a-dire exactement l'algorithme de "
-        "radius='length', applique a un axe code en dur, `rank` etant ignore. "
-        "Utiliser radius='length', rank={1}. Le mode `radius` ne dit plus "
-        "*quel axe* : c'est `rank`, et lui seul.".format(
-            radius, rank_replacement)
-    )
-
-
-def _removed_chord_side_message(value):
-    """Message d'erreur pour `radius='maxlength'` / `'minlength'`.
-
-    Ces noms venaient de `smooth_radius_mode`, ou ils designate le plus long /
-    le plus court des deux **cotes** de la corde. C'est une longueur de
-    segment, pas une direction : le dire explicitement evite qu'on les
-    traduise par `rank=0` / `rank=1`, qui est un contresens.
-    """
-    return (
-        "radius={0!r} n'est pas un mode de rayon : c'etait une valeur de "
-        "l'ancien `smooth_radius_mode`, et il prenait le {1} des deux COTES de "
-        "la corde (les deux demi-cordes, pas un axe propre). Ce n'est pas une "
-        "direction, donc pas un rang de vecteur propre : aucun mode de "
-        "`radius` ne le produit, et `rank` ne peut pas l'exprimer. Si "
-        "l'intention etait un axe, utiliser radius='length' avec rank=0 "
-        "(plus petite valeur propre) ou rank=1 (intermediaire) -- mais le "
-        "resultat sera different de {0!r}, qui portait sur un segment.".format(
-            value, "plus long" if value == "maxlength" else "plus court")
-    )
-
-
-#: Message de la `TypeError` levee si `smooth_radius_mode` est fourni. Ecrit
-#: noir sur blanc parce que ce parametre avait une faute de vocabulaire :
-#: `smooth_radius_mode='maxlength'` etait le plus long des deux COTES, quand
-#: `radius='max'` etait l'axe de valeur propre intermediaire -- le meme mot
-#: ne voulait pas dire la meme chose. C'est le pire genre de piege, et c'est
-#: une des raisons de la suppression.
-_SMOOTH_RADIUS_MODE_REMOVED = (
-    "le parametre `smooth_radius_mode` n'existe plus : le mode `radius` "
-    "s'applique aux DEUX passes, avant et apres lissage. Regle : un mode "
-    "geometrique est recalcule sur la direction lissee, un mode de tenseur "
-    "garde la valeur de la premiere passe (voir docs/API.md §4.7). "
-    "Correspondances : ancien 'length' -> radius='length' ; ancien 'radius' -> "
-    "radius='average' ; ancien 'no' -> radius='eigenval' ou 'anisotropy'. Les "
-    "anciens 'maxlength' / 'minlength' (le plus long / le plus court des deux "
-    "COTES de la corde) n'ont AUCUN equivalent : ce sont des longueurs de "
-    "segment, pas des axes. Si l'intention etait un axe, utiliser "
-    "radius='length' avec rank=0 ou rank=1."
-)
-
-
-def _check_radius(radius):
-    """Valide `radius` et renvoie son code, ou leve avec le bon message.
-
-    Les modes supprimes ont chacun leur message : un message generique
-    "valeur inconnue" obligerait l'utilisateur a deviner que 'min' etait un
-    axe, alors que l'information est dans le code.
-    """
-    if radius in RADIUS_CODES:
-        return RADIUS_CODES[radius]
-    if radius in REMOVED_RADIUS_AXES:
-        raise ValueError(_removed_axis_message(radius,
-                                               REMOVED_RADIUS_AXES[radius]))
-    if radius in REMOVED_CHORD_SIDE_MODES:
-        raise ValueError(_removed_chord_side_message(radius))
-    raise ValueError("radius inconnu: {0!r} (attendu: {1})".format(
-        radius, sorted(RADIUS_CODES)))
-
-
-#: Modes de `radius` qui sont des grandeurs de **TENSEUR**. Leur scalaire est
-#: donc conserve tel quel par le lissage (cf. la regle de recalcul), ce qui
-#: doit etre dit a l'utilisateur plutot que laisse a deviner.
-TENSOR_RADIUS_MODES = ("eigenval", "anisotropy")
-
-#: Ce qu'est reellement chaque mode de tenseur, pour adapter le message
-#: d'avertissement : 'eigenval' et 'anisotropy' ne sont pas deux Variations du
-#: meme mot, et dire "ce n'est pas une longueur" pour les deux serait
-#: approximatif.
-_TENSOR_RADIUS_WHAT = {
-    "eigenval": "une valeur propre du tenseur d'orientation, pas une longueur",
-    "anisotropy": "un rapport de valeurs propres du tenseur d'orientation, "
-                  "pas une longueur",
+# The mode says ONLY which quantity is computed. The axis is always
+# chosen by `rank`, including for the geometric modes.
+MODE_CODES = {
+    "length": 0,       # mean half-distance along u_rank
+    "average": 1,      # Altendorf mean radius in the plane
+                       # perpendicular to u_rank
 }
 
 
-def _tensor_radius_warning(radius):
-    """Message du `RuntimeWarning` emis pour un mode de tenseur + lissage.
-
-    Le mode est nomme, la raison est donnee, et les modes geometriques sont
-    proposes : c'est exactement l'information qui manque a l'utilisateur pour
-    choisir.
-    """
-    return (
-        "radius={0!r} est {1} : le lissage lisse le champ de DIRECTIONS, pas "
-        "le tenseur d'orientation, donc il ne peut pas recalculer ce scalaire. "
-        "La valeur de la premiere passe est conservee telle quelle, et "
-        "smooth=True n'agit alors que sur le champ vecteur x/y/z. Utilisez "
-        "radius='length' ou radius='average' pour que le lissage agisse aussi "
-        "sur le champ scalaire.".format(radius, _TENSOR_RADIUS_WHAT[radius])
-    )
+def _check_mode(mode):
+    """Validate `mode` and return its integer code."""
+    try:
+        return MODE_CODES[mode]
+    except KeyError:
+        raise ValueError(
+            "unknown mode: {0!r} (expected: {1})".format(
+                mode, sorted(MODE_CODES)))
 
 
 # ---------------------------------------------------------------------------
-# Jeu de directions
+# Direction set
 # ---------------------------------------------------------------------------
 
 def directions_endpoints(n):
-    """Retourne les vecteurs directeurs correspondant a une discretisation
-    homogene de l'espace selon 2*n+1 directions selon les 3 axes.
+    """Return the director vectors of a homogeneous discretization of
+    space into 2*n+1 points along the 3 axes.
 
-    n=1 -> 13 directions, n=2 -> 49 directions (defaut).
+    n=1 -> 13 directions, n=2 -> 49 directions (default).
     """
     endpoints = []
 
@@ -242,7 +101,7 @@ def directions_endpoints(n):
 
             # Face z=1
             endpoints.append((xi, xj, 1))
-            # Moitie du contour de la face z=0
+            # Half of the contour of the face z=0
             if i == 2 * n:
                 endpoints.append((xi, xj, 0))
             if j == 2 * n and i > 0 and i < 2 * n:
@@ -262,8 +121,8 @@ def directions_endpoints(n):
 
 
 def angle_projection(i, n):
-    """Projection angulaire de l'indice i sur [-1, 1] pour une decoupe en 2n+1
-    points."""
+    """Angular projection of the index i onto [-1, 1] for a cut into
+    2n+1 points."""
     from numpy import tan, pi
     if i >= n:
         return tan((i - n) * pi / float(4 * n))
@@ -272,7 +131,7 @@ def angle_projection(i, n):
 
 
 # ---------------------------------------------------------------------------
-# Tenseur d'orientation (version NumPy, utilisee hors du kernel)
+# Orientation tensor (NumPy version, used outside the kernel)
 # ---------------------------------------------------------------------------
 
 def orientation_tensor(data):
@@ -286,11 +145,10 @@ def orientation_tensor(data):
         eigenvectors :array of shape (3,3)
         (sorted in increasing order)
 
-    NOTE: le py2 d'origine appelait `np.linalg.eig`, le solveur general, qui
-    renvoie des vecteurs propres *complexes* pour une matrice symetrique ; le
-    `astype(np.float64)` qui suivait tronquait silencieusement la partie
-    imaginaire. On utilise `eigh`, qui est le solveur prevu pour les matrices
-    symetriques : resultat correct, plus rapide, et reellement reel.
+    `np.linalg.eigh` is the solver for symmetric matrices: the
+    general `eig` returns *complex* eigenvectors for a symmetric
+    matrix, and a cast to real would truncate the imaginary part
+    silently.
     """
     data = np.array(data)
     I11 = (data[:, 0] ** 2).sum()
@@ -308,38 +166,35 @@ def orientation_tensor(data):
 
 
 # ---------------------------------------------------------------------------
-# Marche des demi-cordes -- SEUL kernel de marche du module
+# Half-chord march -- the ONLY march kernel of the module
 # ---------------------------------------------------------------------------
 
 @njit(inline="always", cache=True, error_model="numpy")
 def _march_half_chords(img, ox, oy, oz, vx, vy, vz, limit):
-    """Marche pas a pas le long de +v puis de -v depuis le voxel (ox, oy, oz)
-    et retourne le couple (demi-corde dans +v, demi-corde dans -v).
+    """March step by step along +v then -v from the voxel (ox, oy, oz)
+    and return the pair (half-chord in +v, half-chord in -v).
 
-    C'est l'unique primitive de marche du module : `compute_half_chords` (n
-    directions) et `compute_segment_length` (un vecteur) ne sont que deux
-    appels a cette fonction -- le second est le cas n=1 du premier.
+    This is the only march primitive of the module:
+    `compute_half_chords` (n directions) and `compute_segment_length`
+    (one vector) are just calls to this function -- the latter is the
+    n=1 case of the former.
 
-    Parametres
+    Parameters
     ----------
-    img : ndarray 3D
-        fond = 0, objet > 0.
+    img : 3-D ndarray
+        background = 0, object > 0.
     ox, oy, oz : float
-        position de depart (le voxel lui-meme).
+        starting position (the voxel itself).
     vx, vy, vz : float
-        direction unitaire.
+        unit direction.
     limit : float
-        demi-distance maximale de parcours. Si 0, remplacé par
-        max(img.shape), comme dans le C++ d'origine (`if (limit==0.)`).
+        maximum march distance. If 0, replaced by max(img.shape).
 
-    ecart assume par rapport au C++ d'origine :
-      * les calculs geometriques sont en float64, pas en float32 (le C++ usarit
-        `std::valarray<float>`). Non verifiable de toute facon -- le py2 ne
-        tourne plus -- et incoherent avec la sortie float64 de l'API.
-      * une lecture hors de l'image vaut 0 (fond). Le C++ d'origine indexait
-        `img` sans controle de bornes, donc hors volume il lisaient de la
-        memoire non initialisee. On applique ici l'intention de `main()`, qui
-        borde l'image de deux voxels de zeros.
+    Two deliberate deviations from a naive implementation:
+      * the geometry runs in float64, like the whole module;
+      * a read outside the image counts as background (0): the march
+        is bounded, and a truncated half-chord must not read
+        uninitialized memory.
     """
     nx = img.shape[0]
     ny = img.shape[1]
@@ -362,13 +217,13 @@ def _march_half_chords(img, ox, oy, oz, vx, vy, vz, limit):
     if abs(dz) > amax:
         amax = abs(dz)
 
-    # std::round() du C++ : arrondi au plus proche, 0.5 s'ecartant de zero.
-    # round() de Python est banker's rounding : numeriquement different.
+    # C's round(): nearest, halves away from zero. Python's round()
+    # is banker's rounding: numerically different.
     nstep = int(np.floor(amax + 0.5))
     if nstep < 1:
-        # Inatteignable pour un vecteur normalise et limit >= 1
-        # (max|composante| >= 1/sqrt(3) > 0.5). Garde purely defensive contre
-        # une division par zero.
+        # Unreachable for a unit vector and limit >= 1
+        # (max|component| >= 1/sqrt(3) > 0.5). Purely defensive
+        # guard against a division by zero.
         nstep = 1
 
     dist0 = 0.0
@@ -388,7 +243,6 @@ def _march_half_chords(img, ox, oy, oz, vx, vy, vz, limit):
         t2 = oz
         end = 0
         dist = 0.0
-        bc = 0
 
         for s in range(nstep):
             p0 += stx
@@ -399,7 +253,7 @@ def _march_half_chords(img, ox, oy, oz, vx, vy, vz, limit):
             jj = int(p1)
             kk = int(p2)
             if ii < 0 or ii >= nx or jj < 0 or jj >= ny or kk < 0 or kk >= nz:
-                value = 0  # hors image => fond
+                value = 0  # outside the image => background
             else:
                 value = img[ii, jj, kk]
 
@@ -413,20 +267,13 @@ def _march_half_chords(img, ox, oy, oz, vx, vy, vz, limit):
                 b2 = p2 - t2
                 dist = np.sqrt(a0 * a0 + a1 * a1 + a2 * a2) \
                     + np.sqrt(b0 * b0 + b1 * b1 + b2 * b2) / 2.0
-
-                # BUG connu non corrige (herite du py2, ligne 139/467) : la
-                # condition sur p[1] a ete remplacee par une seconde condition
-                # sur p[0]. Sans effet : `bc` n'est lu nulle part (le bloc
-                # correctif associe est commente depuis le py2 d'origine).
-                if ii == 0 or ii == nx - 1 or ii == 0 or jj == ny - 1 or kk == 0 or kk == nz - 1:
-                    bc = 1
                 break
 
             t0 = p0
             t1 = p1
             t2 = p2
 
-        # Si on atteint la limite avant de sortir de l'objet
+        # The limit is reached before leaving the object
         if end == 0:
             a0 = t0 - ox
             a1 = t1 - oy
@@ -443,12 +290,13 @@ def _march_half_chords(img, ox, oy, oz, vx, vy, vz, limit):
 
 @njit(cache=True, error_model="numpy")
 def _half_chords_at(img, ox, oy, oz, vectors, limit):
-    """Demi-cordes pour les `n` directions de `vectors`.
+    """Half-chords for the `n` directions of `vectors`.
 
-    Les lignes n..2n-1 sont les opposes des lignes 0..n-1 : c'est
-    l'antisymetrie `half_chords[len(vectors):] = -half_chords[:len(vectors)]`
-    du py2, conservee telle quelle. Le tableau est une variable locale du
-    thread (plus de global ecrit puis relu par du Python).
+    Rows n..2n-1 are the opposites of rows 0..n-1: the antisymmetry
+    `half_chords[len(vectors):] = -half_chords[:len(vectors)]` makes
+    the orientation tensor invariant to the sign of the eigenvectors.
+    The array is a thread-local variable (no global written then read
+    by Python).
     """
     n = vectors.shape[0]
     hc = np.zeros((2 * n, 3), dtype=np.float64)
@@ -473,11 +321,10 @@ def _half_chords_at(img, ox, oy, oz, vectors, limit):
 
 @njit(cache=True, error_model="numpy")
 def _tensor_and_eigh(hc):
-    """Tenseur d'orientation puis diagonalisation.
+    """Orientation tensor, then diagonalization.
 
-    `np.linalg.eigh` est supporte en mode nopython par numba 0.68 (verifie) :
-    aucun repli NumPy pur n'est necessaire. Le jalon B supprimera cet appel
-    par voxel au profit d'un solveur symetrique 3x3 analytique.
+    `np.linalg.eigh` is supported in nopython mode by numba: no
+    pure-NumPy fallback is needed.
     """
     n2 = hc.shape[0]
     I11 = np.sum(hc[:, 0] * hc[:, 0])
@@ -487,7 +334,7 @@ def _tensor_and_eigh(hc):
     I13 = np.sum(hc[:, 0] * hc[:, 2])
     I23 = np.sum(hc[:, 1] * hc[:, 2])
 
-    # division vraie (pas 1.0/n2 * Iij : ce n'est pas le meme flottant)
+    # true division (not 1.0/n2 * Iij: not the same float)
     M = np.empty((3, 3), dtype=np.float64)
     M[0, 0] = I11 / n2
     M[1, 1] = I22 / n2
@@ -499,14 +346,15 @@ def _tensor_and_eigh(hc):
     M[1, 2] = I23 / n2
     M[2, 1] = I23 / n2
 
-    # eigh renvoie deja les valeurs propres en ordre croissant.
+    # eigh already returns the eigenvalues in increasing order.
     return np.linalg.eigh(M)
 
 
 @njit(cache=True, error_model="numpy")
 def _window_mean(r, lo, hi):
-    """Moyenne de r[lo:hi]. Pour avg=1 (seul cas atteignable via l'API) la
-    fenetre fait 2 elements et le resultat est identique a np.mean."""
+    """Mean of r[lo:hi]. For avg=1 (the only case reachable through
+    the API) the window holds 2 elements and the result is identical
+    to np.mean."""
     s = 0.0
     n = 0
     for i in range(lo, hi):
@@ -519,10 +367,11 @@ def _window_mean(r, lo, hi):
 
 @njit(cache=True, error_model="numpy")
 def _average_radius(hc, vectors, vx, vy, vz, avg):
-    """Rayon moyen d'Altendorf et al. : demi-corde projetee sur le plan
-    perpendiculaire a v, trie, puis moyenne d'une fenetre centrale.
+    """Altendorf et al. mean radius: the half-chords projected on the
+    plane perpendicular to v, sorted, then the mean of a central
+    window.
 
-    `avg <= 0` reproduit le `avg is None` du py2 (mean trimme, avg = n//4).
+    `avg <= 0` widens the window to n // 4 (the untrimmed mean).
     """
     n = vectors.shape[0]
     r = np.zeros(n, dtype=np.float64)
@@ -533,8 +382,8 @@ def _average_radius(hc, vectors, vx, vy, vz, avg):
         hz = hc[i, 2]
         nrm = np.sqrt(hx * hx + hy * hy + hz * hz)
         c = abs(vx * vectors[i, 0] + vy * vectors[i, 1] + vz * vectors[i, 2])
-        # py2 : min(|dot|, 1) -- un `min` laissait passer 1+eps vers arccos,
-        # donc NaN. np.clip(..., 0, 1) est la correction correcte.
+        # clip: a dot product slightly above 1 would drive arccos
+        # into NaN.
         if c > 1.0:
             c = 1.0
         r[i] = nrm * abs(np.sin(np.arccos(c)))
@@ -553,8 +402,8 @@ def _average_radius(hc, vectors, vx, vy, vz, avg):
         lo = 0
     d = _window_mean(r, lo, hi)
 
-    # py2 : `while d == 0: midpoint += 1` sans borne -- le slice videait
-    # silencieusement la liste et numpy renvoyait nan. On borne la boucle.
+    # bounded walk: the naive `while d == 0: midpoint += 1` runs
+    # past the end of the sorted list when every half-chord is zero.
     while d == 0.0 and hi < n:
         midpoint += 1
         hi = midpoint + a
@@ -569,29 +418,23 @@ def _average_radius(hc, vectors, vx, vy, vz, avg):
 
 
 # ---------------------------------------------------------------------------
-# Kernel 1 : champ d'orientations, un voxel par iteration de prange
+# Kernel 1: orientation field, one voxel per prange iteration
 # ---------------------------------------------------------------------------
 
 @njit(inline="always", cache=True, error_model="numpy")
-def _orientation_impl(img, vectors, coords, rank, radius_code, limit_hc,
+def _orientation_impl(img, vectors, coords, rank, mode_code, limit_hc,
                       limit_seg, x, y, z, scalars):
-    """marche des endpoints -> tenseur -> diagonalisation -> vecteur de rang
-    `rank` -> scalaire -> ecriture de x/y/z/scalars, sans aucun tableau
-    intermediaire alloue par Python.
+    """march the endpoints -> tensor -> diagonalization -> the vector of
+    rank `rank` -> the scalar of `mode_code` -> write x/y/z/scalars,
+    with no intermediate array allocated by Python.
 
-    Les quatre modes de `radius` **respectent tous `rank`**. Les modes
-    geometriques (`length`, `average`) partent du vecteur de rang `rank`
-    lui-meme -- celui qui vient d'etre ecrit dans x/y/z -- donc la coordonnee
-    du champ et la grandeur du scalaire ne peuvent plus diverger. Les modes de
-    tenseur (`eigenval`, `anisotropy`) sont des fonctions des valeurs propres.
+    Both modes of `mode` respect `rank`: they start from the rank-
+    `rank` vector itself -- the one just written into x/y/z -- so the
+    coordinate field and the scalar cannot diverge.
 
-    Avec `rank=2`, `length` et `average` donnent exactement ce que donnaient
-    les anciens modes homonymes, qui utilisaient `eigenvec[:, 2]` code en dur :
-    c'est l'invariant numerique verifie octet pour octet (docs/API.md §3).
-
-    `limit_hc` est le `limit` passe a compute_half_chords (2*max(shape)), et
-    `limit_seg` celui passe a compute_segment_length (0. -> max(img.shape)).
-    Les deux etaient differents dans le py2 d'origine.
+    `limit_hc` is the `limit` passed to compute_half_chords
+    (2*max(shape)), and `limit_seg` the one passed to
+    compute_segment_length (0. -> max(img.shape)).
     """
     ncoords = coords.shape[0]
 
@@ -611,45 +454,40 @@ def _orientation_impl(img, vectors, coords, rank, radius_code, limit_hc,
         vz = eigenvec[2, rank]
 
         d = 0.0
-        if radius_code == 0:      # 'length' : demi-distance le long de u_rank
+        if mode_code == 0:      # 'length': half-distance along u_rank
             l1, l2 = _march_half_chords(img, ox, oy, oz, vx, vy, vz, limit_seg)
             d = (l1 + l2) / 2.0
-        elif radius_code == 2:    # 'eigenval' -> lambda_rank
-            d = eigenval[rank]
-        elif radius_code == 3:    # 'anisotropy' -> sans dimension, donc
-            #                              independant de `rank`
-            d = (eigenval[2] - eigenval[1]) / (eigenval[2] + eigenval[1])
-        else:                     # 'average' : rayon d'Altendorf dans le
-            #                              plan perpendiculaire a u_rank
+        else:                   # 'average': Altendorf radius in the
+            #                    plane perpendicular to u_rank
             d = _average_radius(hc, vectors, vx, vy, vz, 1)
 
-        # Ecriture : le calcul est float64 (eigenvec vient de `eigh` sur une
-        # matrice float64), le tableau de stockage peut etre float32. Le
-        # `np.float64(...)` rend le caste explicite plutot que laisse
-        # propager le type du tableau ; l'arithmetique, elle, ne depend
-        # jamais du dtype de stockage.
+        # Write: the computation is float64 (eigenvec comes from `eigh`
+        # on a float64 matrix), the storage array may be float32. The
+        # explicit np.float64(...) makes the cast visible instead of
+        # letting the array type propagate; the arithmetic never
+        # depends on the storage dtype.
         x[ci, cj, ck] = np.float64(vx)
         y[ci, cj, ck] = np.float64(vy)
         z[ci, cj, ck] = np.float64(vz)
         scalars[ci, cj, ck] = np.float64(d)
 
 
-def _orientation_kernel_parallel(img, vectors, coords, rank, radius_code,
-                                limit_hc, limit_seg, x, y, z, scalars):
-    _orientation_impl(img, vectors, coords, rank, radius_code, limit_hc,
+def _orientation_kernel_parallel(img, vectors, coords, rank, mode_code,
+                               limit_hc, limit_seg, x, y, z, scalars):
+    _orientation_impl(img, vectors, coords, rank, mode_code, limit_hc,
                       limit_seg, x, y, z, scalars)
 
 
-def _orientation_kernel_serial(img, vectors, coords, rank, radius_code,
-                              limit_hc, limit_seg, x, y, z, scalars):
-    _orientation_impl(img, vectors, coords, rank, radius_code, limit_hc,
+def _orientation_kernel_serial(img, vectors, coords, rank, mode_code,
+                             limit_hc, limit_seg, x, y, z, scalars):
+    _orientation_impl(img, vectors, coords, rank, mode_code, limit_hc,
                       limit_seg, x, y, z, scalars)
 
 
-# Deux fonctions Python distinctes, et non un simple drapeau `parallel` passe
-# a njit() : la cle d'index de numba ne contient pas les options de
-# compilation, et c'est le nom de la fonction qui les tient separes. Mesure :
-# parallel 0.0886 s / serial 0.7716 s sur 100^3 a n_dir=2, soit 8.71x.
+# Two distinct Python functions, not a simple `parallel` flag passed
+# to njit(): the numba cache index key does not contain the compile
+# options, and the function name is what keeps them apart. Measured:
+# parallel 0.0886 s / serial 0.7716 s on 100^3 at n_dir=2, i.e. 8.71x.
 _orientation_parallel = njit(parallel=True, cache=True, fastmath=False,
                              nogil=True)(_orientation_kernel_parallel)
 _orientation_serial = njit(parallel=False, cache=True, fastmath=False,
@@ -660,46 +498,43 @@ del _orientation_kernel_serial
 
 
 # ---------------------------------------------------------------------------
-# Kernel 2 : lissage du champ -- Jacobi par double buffer
+# Kernel 2: field smoothing -- Jacobi with a double buffer
 # ---------------------------------------------------------------------------
 #
-# Le py2 faisait UNE passe de Gauss-Seidel : `local_smooth` lisait x/y/z chez les
-# voisins *pendant* qu'il les reecrivait, donc le resultat dependait de l'ordre
-# de parcours (et, en py2, de l'ordre des tranches du `multiprocessing.Pool`).
-# Consequence mesuree : VEC-R2 et VEC-R2-SMOOTHED different, et le resultat
-# change d'un `parallel=True` a l'autre.
+# The pass is cut into two *stages separated by an implicit barrier*
+# (the end of a prange is the end of the writing of every voxel):
 #
-# On decoupe la passe en deux etages *séparés par une barrier implicite* (fin
-# d'un prange = fin de l'ecriture de tous les voxels) :
+#   stage 1 (`_smooth_field_impl`)  : reads a frozen snapshot
+#                                     x0/y0/z0, writes x1/y1/z1.
+#                                     Reading and writing never
+#                                     overlap -> the traversal order
+#                                     CANNOT influence the result.
+#   stage 2 (`_smooth_scalar_impl`) : reads its OWN vector
+#                                     x[ci,cj,ck], the image, and
+#                                     writes scalars[ci,cj,ck]. No
+#                                     cross-read between voxels:
+#                                     deterministic by construction.
 #
-#   etage 1 (`_smooth_field_impl`)  : lit un instantane gele x0/y0/z0, ecrit
-#                                    x1/y1/z1. Lecture et ecriture ne se
-#                                    recouvrent jamais -> l'ordre de traitement
-#                                    est IMPOSSIBLE d'influencer le resultat.
-#   etage 2 (`_smooth_scalar_impl`) : lit son PROPRE vecteur lisse x[ci,cj,ck],
-#                                    l'image, et ecrit scalars[ci,cj,ck]. Aucune
-#                                    lecture croisee entre voxels : deja
-#                                    deterministe avant correction.
-#
-# Cout : +3 volumes float64 (x1/y1/z1), soit 24 Mo en 100^3 mais 3 Go en 512^3.
-# C'est le prix de la reproductibilite. Voir docs/API.md section 4.
+# Cost: +3 float64 volumes (x1/y1/z1), 24 MB at 100^3 but 3 GB at
+# 512^3. That is the price of reproducibility. See docs/API.md
+# section 4.
 
 @njit(inline="always", cache=True, error_model="numpy")
 def _smooth_field_impl(img, coords, smoothsize, x0, y0, z0, x1, y1, z1):
-    """Etape 1 du lissage : moyenne des vecteurs alignes par le signe.
+    """Stage 1 of smoothing: sign-aligned vector mean.
 
-    Pour chaque voxel de `coords`, accumule les vecteurs x0/y0/z0 des voisins
-    non nuls de la boite (2*smoothsize+1)^3, en **opposant** chaque voisin si
-    son produit scalaire avec la moyenne courante est negatif (regle du py2,
-# conservee telle quelle), normalise, et ecrit dans x1/y1/z1.
+    For every voxel of `coords`, accumulate the x0/y0/z0 vectors of
+    the non-zero neighbours in the (2*smoothsize+1)^3 box, **flipping**
+    each neighbour whose dot product with the running mean is negative,
+    normalize, and write to x1/y1/z1.
 
-    Le champ lu (x0/y0/z0) et le champ ecrit (x1/y1/z1) sont **deux tableaux
-    distincts** : c'est ce qui rend le resultat independant de l'ordre de
-    parcours, par construction, sans rien serialiser.
+    The read field (x0/y0/z0) and the written field (x1/y1/z1) are
+    **two distinct arrays**: that is what makes the result independent
+    of the traversal order, by construction, without serializing
+    anything.
 
-    On ne divise pas par zero si nrm == 0 (le py2 ne le faisait pas non plus) :
-    un voxel dont toute la fenetre est a zero produit donc un NaN. Corriger
-    serait un changement de sortie, donc un chantier separe.
+    No division by zero when nrm == 0: a voxel whose whole window is
+    zero produces a NaN.
     """
     ncoords = coords.shape[0]
     nx = img.shape[0]
@@ -720,13 +555,13 @@ def _smooth_field_impl(img, coords, smoothsize, x0, y0, z0, x1, y1, z1):
                 for k in range(ck - smoothsize, ck + smoothsize + 1):
                     if i >= 0 and j >= 0 and k >= 0 and i < nx and j < ny and k < nz:
                         if img[i, j, k] != 0:
-                            # Lecture explicitee en float64 : le tampon peut
-                            # etre float32, l'accumulation ne doit pas l'etre.
+                            # Explicit float64 read: the buffer may be
+                            # float32, the accumulation must not be.
                             ux = np.float64(x0[i, j, k])
                             uy = np.float64(y0[i, j, k])
                             uz = np.float64(z0[i, j, k])
-                            # On prend l oppose du vecteur si le produit
-                            # scalaire est negatif.
+                            # Flip the neighbour when the dot product
+                            # is negative.
                             nrm = np.sqrt(avx * avx + avy * avy + avz * avz)
                             if nrm > 0:
                                 if ux * avx + uy * avy + uz * avz >= 0:
@@ -749,26 +584,18 @@ def _smooth_field_impl(img, coords, smoothsize, x0, y0, z0, x1, y1, z1):
 
 
 @njit(inline="always", cache=True, error_model="numpy")
-def _smooth_scalar_impl(img, vectors, coords, radius_code, limit_hc,
+def _smooth_scalar_impl(img, vectors, coords, mode_code, limit_hc,
                         limit_seg, x, y, z, scalars):
-    """Etape 2 du lissage : scalaire du mode `radius_code`, sur le vecteur lisse.
+    """Stage 2 of smoothing: the `mode_code` scalar, on the smoothed
+    vector.
 
-    Ne lit que son PROPRE voxel (`x[ci,cj,ck]`, `scalars[ci,cj,ck]`) et
-    l'image, qui n'est jamais ecrite : aucune lecture croisee entre voxels,
-    donc aucune dependance a l'ordre de parcours. C'etait deja vrai dans la
-    passe unique du py2 ; c'est l'etage 1 qui etait en cause.
+    Reads only its OWN voxel (`x[ci,cj,ck]`, `scalars[ci,cj,ck]`) and
+    the image, which is never written: no cross-read between voxels,
+    hence no dependence on the traversal order.
 
-    x/y/z sont ici le champ **lisse** (sortie de l'etage 1).
-
-    REGLE DE RECALCUL, ecrite noir sur blanc (docs/API.md §4.7) :
-
-    * mode **geometrique** (`length`, `average`) : le scalaire est RECALCULE
-      apres lissage, sur la direction lissee -- c'est la seule chose
-      recurrente ;
-    * mode de **tenseur** (`eigenval`, `anisotropy`) : le scalaire de la
-      premiere passe est **conserve**, parce qu'il est fonction des valeurs
-      propres et que le lissage lisse un *champ de directions*, pas un tenseur.
-      Le recalculer supposerait un tenseur lisse, qui n'existe pas ici.
+    x/y/z are here the **smoothed** field (output of stage 1). Both
+    modes are geometric: the scalar is RECOMPUTED after smoothing, on
+    the smoothed direction -- the only quantity that recurs.
     """
     ncoords = coords.shape[0]
 
@@ -781,39 +608,37 @@ def _smooth_scalar_impl(img, vectors, coords, radius_code, limit_hc,
         vy = np.float64(y[ci, cj, ck])
         vz = np.float64(z[ci, cj, ck])
 
-        if radius_code == 0:      # 'length'
+        if mode_code == 0:      # 'length'
             l1, l2 = _march_half_chords(img, float(ci), float(cj), float(ck),
                                         vx, vy, vz, limit_seg)
             dist = (l1 + l2) / 2.0
-        elif radius_code == 1:    # 'average'
+        else:                   # 'average'
             hc = _half_chords_at(img, float(ci), float(cj), float(ck),
                                  vectors, limit_hc)
             dist = _average_radius(hc, vectors, vx, vy, vz, 1)
-        else:                     # 'eigenval' / 'anisotropy' : tenseur,
-            #                              valeur de la premiere passe
-            dist = np.float64(scalars[ci, cj, ck])
 
         scalars[ci, cj, ck] = np.float64(dist)
 
 
-# Quatre entrees compilees distinctes : deux etages x (parallel, serial).
+# Four distinct compiled entry points: two stages x (parallel, serial).
 #
-# Pourquoi deux fonctions Python distinctes plutot qu'un drapeau `parallel`
-# passe a njit() : la cle d'index de numba
+# Why two distinct Python functions instead of a `parallel` flag passed
+# to njit(): the numba cache index key
 # (caching._index_key = (sig, magic_tuple(), sha256(co_code), sha256(cvars)))
-# ne contient **pas** les options de compilation, et le `disambiguator` du
-# fichier de cache est le sha256 des **deux premieres lignes** de la fonction.
-# Un `njit(parallel=flag)` sur une seule pyfunc donnerait donc deux runs qui
-# partagent le meme fichier de cache, et le second relirait la version deja
-# compilee par le premier.
+# does **not** contain the compile options, and the `disambiguator` of
+# the cache file is the sha256 of the **first two lines** of the
+# function. A single pyfunc wrapped by `njit(parallel=flag)` would
+# therefore share the same cache file for both runs, and the second
+# would re-read the version compiled by the first.
 #
-# Mesure (numba 0.68, 100^3, n_dir=2, 78 722 voxels) : parallel 0.0886 s /
-# serial 0.7716 s, soit 8.71x a 20 threads. Si le serial relisait le cache du
-# parallel, il serait aussi rapide. A noter que les deux wrappers ont un
-# bytecode **identique** (le corps est une seule parenthese autour d'un appel) :
-# ce qui les distingue est le nom de la fonction, qui entre dans le
-# `disambiguator`. Les noms doivent donc rester distincts -- c'est la seule
-# chose qui les tient separes.
+# Measured (numba 0.68, 100^3, n_dir=2, 78 722 voxels): parallel
+# 0.0886 s / serial 0.7716 s, i.e. 8.71x at 20 threads. If the
+# serial run re-read the parallel cache it would be just as fast. Note
+# that the two wrappers have **identical** bytecode (the body is a
+# single pair of parentheses around a call): what distinguishes them is
+# the function name, which enters the `disambiguator`. The names must
+# therefore stay distinct -- that is the only thing that keeps them
+# apart.
 def _smooth_field_parallel(img, coords, smoothsize, x0, y0, z0, x1, y1, z1):
     _smooth_field_impl(img, coords, smoothsize, x0, y0, z0, x1, y1, z1)
 
@@ -822,15 +647,15 @@ def _smooth_field_serial(img, coords, smoothsize, x0, y0, z0, x1, y1, z1):
     _smooth_field_impl(img, coords, smoothsize, x0, y0, z0, x1, y1, z1)
 
 
-def _smooth_scalar_parallel(img, vectors, coords, radius_code, limit_hc,
-                            limit_seg, x, y, z, scalars):
-    _smooth_scalar_impl(img, vectors, coords, radius_code, limit_hc,
+def _smooth_scalar_parallel(img, vectors, coords, mode_code, limit_hc,
+                          limit_seg, x, y, z, scalars):
+    _smooth_scalar_impl(img, vectors, coords, mode_code, limit_hc,
                         limit_seg, x, y, z, scalars)
 
 
-def _smooth_scalar_serial(img, vectors, coords, radius_code, limit_hc,
+def _smooth_scalar_serial(img, vectors, coords, mode_code, limit_hc,
                           limit_seg, x, y, z, scalars):
-    _smooth_scalar_impl(img, vectors, coords, radius_code, limit_hc,
+    _smooth_scalar_impl(img, vectors, coords, mode_code, limit_hc,
                         limit_seg, x, y, z, scalars)
 
 
@@ -850,19 +675,99 @@ del _smooth_scalar_serial
 
 
 # ---------------------------------------------------------------------------
-# Aides publiques (hors API figee, mais stables et documentées)
+# Kernel 3: tensor-derived fields, one voxel per prange iteration
+# ---------------------------------------------------------------------------
+#
+# Same march -> tensor -> eigh pipeline as kernel 1, but the output
+# is a function of the tensor itself, not of a direction: no
+# smoothing, which acts on the vector field only.
+
+@njit(inline="always", cache=True, error_model="numpy")
+def _anisotropy_impl(img, vectors, coords, limit_hc, out):
+    """Anisotropy (lambda_max - lambda_mid) / (lambda_max +
+    lambda_mid) per voxel, written into `out`."""
+    ncoords = coords.shape[0]
+
+    for c in prange(ncoords):
+        ci = coords[c, 0]
+        cj = coords[c, 1]
+        ck = coords[c, 2]
+        hc = _half_chords_at(img, float(ci), float(cj), float(ck),
+                             vectors, limit_hc)
+        eigenval, eigenvec = _tensor_and_eigh(hc)
+        out[ci, cj, ck] = np.float64(
+            (eigenval[2] - eigenval[1]) / (eigenval[2] + eigenval[1]))
+
+
+def _anisotropy_kernel_parallel(img, vectors, coords, limit_hc, out):
+    _anisotropy_impl(img, vectors, coords, limit_hc, out)
+
+
+def _anisotropy_kernel_serial(img, vectors, coords, limit_hc, out):
+    _anisotropy_impl(img, vectors, coords, limit_hc, out)
+
+
+_anisotropy_parallel = njit(parallel=True, cache=True, fastmath=False,
+                            nogil=True)(_anisotropy_kernel_parallel)
+_anisotropy_serial = njit(parallel=False, cache=True, fastmath=False,
+                          nogil=True)(_anisotropy_kernel_serial)
+
+del _anisotropy_kernel_parallel
+del _anisotropy_kernel_serial
+
+
+@njit(inline="always", cache=True, error_model="numpy")
+def _eigen_impl(img, vectors, coords, limit_hc, eigenvals, eigenvecs):
+    """The three eigenvalues and the three eigenvectors of the
+    orientation tensor per voxel, written into `eigenvals` (3, ...)
+    and `eigenvecs` (3, 3, ...)."""
+    ncoords = coords.shape[0]
+
+    for c in prange(ncoords):
+        ci = coords[c, 0]
+        cj = coords[c, 1]
+        ck = coords[c, 2]
+        hc = _half_chords_at(img, float(ci), float(cj), float(ck),
+                             vectors, limit_hc)
+        eigenval, eigenvec = _tensor_and_eigh(hc)
+        for k in range(3):
+            eigenvals[k, ci, cj, ck] = np.float64(eigenval[k])
+            eigenvecs[k, 0, ci, cj, ck] = np.float64(eigenvec[0, k])
+            eigenvecs[k, 1, ci, cj, ck] = np.float64(eigenvec[1, k])
+            eigenvecs[k, 2, ci, cj, ck] = np.float64(eigenvec[2, k])
+
+
+def _eigen_kernel_parallel(img, vectors, coords, limit_hc, eigenvals,
+                           eigenvecs):
+    _eigen_impl(img, vectors, coords, limit_hc, eigenvals, eigenvecs)
+
+
+def _eigen_kernel_serial(img, vectors, coords, limit_hc, eigenvals,
+                         eigenvecs):
+    _eigen_impl(img, vectors, coords, limit_hc, eigenvals, eigenvecs)
+
+
+_eigen_parallel = njit(parallel=True, cache=True, fastmath=False,
+                       nogil=True)(_eigen_kernel_parallel)
+_eigen_serial = njit(parallel=False, cache=True, fastmath=False,
+                     nogil=True)(_eigen_kernel_serial)
+
+del _eigen_kernel_parallel
+del _eigen_kernel_serial
+
+
+# ---------------------------------------------------------------------------
+# Public helpers (outside the frozen API, but stable and documented)
 # ---------------------------------------------------------------------------
 
 def compute_half_chords(coords, img, vectors, limit=0.0):
-    """Demi-cordes pour un voxel et un jeu de directions.
+    """Half-chords for one voxel and one set of directions.
 
-    Retourne un tableau (2*len(vectors), 3) *neuf* (ligne n+k = -ligne k).
-    Le py2 ecrivait dans un tableau fourni par l'appelant, parce que le champ
-    `multiprocessing` devait le partager entre workers ; ce n'est plus necessaire.
+    Returns a **new** (2*len(vectors), 3) array (row n+k = -row k).
 
     coords : triplet (i, j, k)
-    img : ndarray 3D, fond = 0
-    vectors : ndarray (n, 3) de directions unitaires
+    img : 3-D ndarray, background = 0
+    vectors : (n, 3) ndarray of unit directions
     limit : 0. -> max(img.shape)
     """
     c = np.asarray(coords, dtype=np.int64).reshape(3)
@@ -873,10 +778,10 @@ def compute_half_chords(coords, img, vectors, limit=0.0):
 
 
 def compute_segment_length(img, vector, coords, limit=0.0):
-    """Les deux longueurs incluses dans l'objet passant par `coords` et de
-    direction `vector`.
+    """The two lengths inside the object passing through `coords` and
+    of direction `vector`.
 
-    C'est le cas n=1 de `compute_half_chords`.
+    It is the n=1 case of `compute_half_chords`.
     """
     c = np.asarray(coords, dtype=np.int64).reshape(3)
     v = np.ascontiguousarray(vector, dtype=np.float64).reshape(3)
@@ -886,227 +791,199 @@ def compute_segment_length(img, vector, coords, limit=0.0):
                               float(limit))
 
 
+def _resolve_coords(img, list_of_coords):
+    """Normalize `list_of_coords` into an (N, 3) int64 array.
+
+    `None` and the string "auto" both mean "every voxel with
+    img > 0". The string is the vocabulary of the sidecar
+    (`pymiam.io.summarize_list_of_coords`), so replaying
+    `local_orientation_field(**meta["parameters"])` works without
+    translation. The normalization happens before the None dispatch,
+    otherwise "auto" would be iterated character by character.
+    """
+    if isinstance(list_of_coords, str):
+        if list_of_coords != "auto":
+            raise ValueError(
+                'list_of_coords: only the string "auto" is accepted, '
+                'it means "every voxel of the object" (got: {0!r})'.format(
+                    list_of_coords))
+        list_of_coords = None
+
+    if list_of_coords is None:
+        return np.ascontiguousarray(
+            np.array(np.where(img > 0), dtype=np.int64).T)
+    if not isinstance(list_of_coords, np.ndarray):
+        list_of_coords = list(list_of_coords)  # generators accepted
+    return np.ascontiguousarray(
+        np.asarray(list_of_coords, dtype=np.int64).reshape(-1, 3))
+
+
+def _check_dtype(dtype):
+    """Validate the storage `dtype` (float32 or float64)."""
+    dtype = np.dtype(dtype)
+    if dtype not in (np.dtype(np.float32), np.dtype(np.float64)):
+        raise ValueError(
+            "dtype must be np.float32 (default) or np.float64 (got: "
+            "{0!r})".format(dtype))
+    return dtype
+
+
+def _check_img(img):
+    """Validate and make contiguous the 3-D input image."""
+    img = np.ascontiguousarray(img)
+    if img.ndim != 3:
+        raise ValueError("img must be 3-D (got {0}D)".format(img.ndim))
+    return img
+
+
+def _n_dir_warning(n_dir):
+    if n_dir > 2:
+        print("High number of tested directions to compute the directed "
+              "distance transform. It may take a long time to run!!")
+
+
 # ---------------------------------------------------------------------------
-# API publique
+# Public API
 # ---------------------------------------------------------------------------
 
-def local_orientation_field(img, list_of_coords=None, rank=2, radius="length",
-                            n_dir=2, smooth=False, smoothsize=1,
-                            parallel=True, smooth_iter=1, dtype=np.float32,
-                            **kwargs):
-    """Champ d'orientations locales.
+def local_orientation_field(img, list_of_coords=None, rank=2,
+                            mode="length", n_dir=2, smooth=False,
+                            smoothsize=1, parallel=True, smooth_iter=1,
+                            dtype=np.float32, **kwargs):
+    """Local orientation field.
 
-    Pour chaque voxel de `list_of_coords`, on marche le long de `n_dir`
-    directions, on construit la matrice d'inertie du nuage d'endpoints, on la
-    diagonalise, et on ecrit le vecteur propre de rang `rank` dans x/y/z et le
-    scalaire du mode `radius` dans `scalars`.
+    For every voxel of `list_of_coords`, march along the `n_dir`
+    directions, build the inertia matrix of the endpoint cloud,
+    diagonalize it, and write the eigenvector of rank `rank` into
+    x/y/z and the scalar of `mode` into `scalars`.
 
-    ENTREES
-        img : ndarray uint8 3D. fond = 0, objet > 0.
-        list_of_coords : iterable de (i, j, k). None -> tous les voxels img>0.
-            Les voxels absents de cette liste restent a 0.
-        rank : rang du vecteur propre retourne -- 0 = plus petite valeur
-            propre, 1 = intermediaire, 2 = plus grande (defaut).
-            **C'est le seul bouton « quel axe »**, y compris pour les modes de
-            rayon.
-        radius : 'length' | 'average' | 'eigenval' | 'anisotropy'.
-            Le mode ne dit plus que **quelle grandeur** :
+    Parameters
+    ----------
+    img : ndarray uint8, 3-D
+        background = 0, object > 0.
+    list_of_coords : iterable of (i, j, k), or None
+        Voxels to process; None (or the string "auto") means every
+        voxel with img > 0. Voxels absent from the list stay 0.
+    rank : int in {0, 1, 2}
+        Rank of the returned eigenvector -- 0 = smallest eigenvalue
+        (minor axis), 1 = intermediate (major axis), 2 = largest
+        (local orientation, the default). This is the only "which
+        axis" control, for both modes.
+    mode : {'length', 'average'}
+        Which scalar is written to `scalars`, computed from the
+        rank-`rank` direction u_rank:
 
-            | mode | calcul, en u_rank |
-            |---|---|
-            | 'length'     | demi-distance moyenne le long de u_rank : |
-            |              | marche u_rank, `d = (l+ + l-)/2` |
-            | 'average'    | rayon d'Altendorf : demi-corde projetee sur |
-            |              | le plan **perpendiculaire a u_rank** |
-            | 'eigenval'   | `lambda_rank` |
-            | 'anisotropy' | `(lambda2 - lambda1)/(lambda2 + lambda1)`, |
-            |              | sans dimension et independant de `rank` |
+        * 'length': mean half-distance along u_rank -- a ray march
+          in both directions, `d = (l+ + l-)/2`;
+        * 'average': the Altendorf et al. (2009) mean radius -- the
+          half-chords projected on the plane **perpendicular** to
+          u_rank, sorted, central window averaged.
+    n_dir : int
+        Each axis is cut into 2*n+1 points, giving
+        [(2n+1)^3 - (2n-1)^3]/2 directions. n=1: 13, n=2: 49
+        (default).
+    smooth : bool
+        If True, smooth the vector field. Both modes are geometric,
+        so the scalar is recomputed on the smoothed direction.
+    smoothsize : int
+        Radius of the smoothing filter. 1 -> 3x3x3.
+    parallel : bool
+        prange parallelism (shared memory, no processes). The result
+        is **identical** to parallel=False, smoothing included.
+    smooth_iter : int
+        Number of vector-field smoothing passes. 1 (default) = a
+        single pass. A Jacobi pass only sees the **unsmoothed**
+        values of the neighbours, so its effect spans one
+        (2*smoothsize+1)^3 window; `smooth_iter` passes span
+        `smooth_iter` windows. Ignored when smooth=False; must be
+        >= 1. It is not iterated to convergence: one pass is what
+        the algorithm specifies, not the solution of an equation.
+    dtype : np.float32 or np.float64
+        Storage dtype of the four returned arrays and of the double
+        buffer. The internal arithmetic stays float64 in both cases
+        (march, tensor, `eigh`); only the writes are cast.
 
-            Les anciens 'min' et 'max' sont **supprimes** : c'etait le meme
-            algorithme que 'length' avec un axe code en dur, donc exactement
-            `rank=0` et `rank=1`. Ils lèvent une `ValueError` qui le dit.
-        n_dir : decoupe de chaque axe en 2*n+1 points, soit
-            [(2n+1)^3 - (2n-1)^3]/2 directions. n=1: 13, n=2: 49 (defaut).
-        smooth : si True, lisse le champ vectoriel et applique la regle de
-            recalcul ci-dessous.
-        smoothsize : rayon du filtre de lissage. 1 -> 3x3x3.
-        parallel : parallelisme par prange (memoire partagee, aucun process).
-            Le resultat est **identique** a parallel=False, smoothing compris.
-        smooth_iter : nombre de passes du lissage du champ vectoriel. 1 (defaut)
-            = une seule passe, comme le py2. >1 = ping-pong entre deux tampons
-            pour approximer la portee du Gauss-Seidel du py2 (voir ci-dessous).
-            Ignore si smooth=False ; doit alors valoir >= 1.
-        dtype : dtype de **stockage** des quatre ndarray renvoyes et du
-            snapshot de double tampon. `np.float32` (defaut) ou `np.float64`.
-            L'arithmetique interne reste float64 dans les deux cas (marche,
-            tenseur, `eigh`, alignement par signe) : seule l'ecriture dans les
-            tableaux caste. Voir `docs/API.md` section 8.
+    Smoothing
+    ---------
+    A Jacobi pass with a double buffer, hence reproducible: the field
+    pass reads a frozen snapshot and writes another array. `scalars`
+    is then recomputed in a second pass that reads only its own
+    voxel.
 
-    REGLE DE RECALCUL APRES LISSAGE
+    Returns
+    -------
+    (x, y, z, scalars) : four ndarray, C-order, shape img.shape,
+        initialized to 0, dtype `dtype`.
 
-        Le lissage lisse le **champ de directions**, pas le tenseur
-        d'orientation. Donc :
-
-        * mode **geometrique** (`length`, `average`) : le scalaire est
-          **recalcule** apres lissage, sur la direction lissee ;
-        * mode de **tenseur** (`eigenval`, `anisotropy`) : le scalaire de la
-          premiere passe est **conserve**. Il est fonction des valeurs
-          propres, et il n'existe aucun tenseur lisse dans ce pipeline ;
-          le recalculer serait inventer une grandeur qui n'a pas de sens.
-
-        Cette regle remplace l'ancien `smooth_radius_mode` : elle est
-        inscrite dans le mode lui-meme, donc il n'y a plus de second bouton
-        qui puisse en contredire un.
-
-        AVERTISSEMENT. Comme un mode de tenseur n'est pas recalcule, le
-        combiner avec `smooth=True` laisse le champ scalaire **exactement
-        inchange** : `smooth` n'agit plus que sur x/y/z. C'est une demande
-        valide, mais presque toujours un contresens, donc un `RuntimeWarning`
-        est emis **une fois par appel** (jamais une fois par voxel : le
-        warning est emis en Python, hors du kernel) nommant le mode et
-        proposant `radius='length'` ou `radius='average'`. `stacklevel=2` :
-        il pointe vers la ligne de l'appelant. Le warning est absent si
-        `smooth=False`, et absent pour les modes geometriques.
-
-    SUR LE LISSAGE
-        Le lissage est un **Jacobi a double tampon**, donc reproductible : la
-        passe de champ lit un instantane gele et ecrit dans un autre tableau.
-        `scalars` est ensuite recalcule dans une seconde passe, qui ne lit que
-        son propre voxel.
-
-        `smooth_iter` existe parce que le Gauss-Seidel du py2 propageait
-        l'information a travers tout le domaine en une seule passe, alors
-        qu'une passe de Jacobi ne voit que les valeurs **non** lissees des
-        voisins. Avec `smoothsize=1` l'ecart est negligeable ; si la portee
-        large du Gauss-Seidel compte, `smooth_iter` est le reglage honnete.
-        On n'itere pas jusqu'a convergence : le py2 faisait une seule passe, ce
-        n'est pas une resolution d'equation.
-
-    SORTIES
-        (x, y, z, scalars) : quatre ndarray C-order de forme img.shape,
-        initialises a 0, de dtype `dtype`.
-
-    LEVE
-        ValueError : rank hors {0,1,2}, `radius` inconnu, mode supprime
-            ('min', 'max', 'maxlength', 'minlength'), `img.ndim != 3`,
-            `dtype` invalide, `smooth=True` et `smooth_iter < 1`.
-        TypeError : `smooth_radius_mode` fourni.
+    Raises
+    ------
+    ValueError
+        rank not in {0, 1, 2}, unknown `mode`, `img.ndim != 3`,
+        invalid `dtype`, or smooth=True with smooth_iter < 1.
+    TypeError
+        unexpected keyword argument.
     """
     t0 = time.time()
 
-    if "smooth_radius_mode" in kwargs:
-        raise TypeError(_SMOOTH_RADIUS_MODE_REMOVED)
     if kwargs:
         raise TypeError(
-            "local_orientation_field() a recu un argument inattendu : {0}. "
-            "Parametres acceptes : img, list_of_coords, rank, radius, n_dir, "
+            "local_orientation_field() got an unexpected argument: {0}. "
+            "Accepted parameters: img, list_of_coords, rank, mode, n_dir, "
             "smooth, smoothsize, parallel, smooth_iter, dtype.".format(
                 ", ".join(sorted(repr(k) for k in kwargs)))
         )
 
-    radius_code = _check_radius(radius)
+    mode_code = _check_mode(mode)
     if rank not in (0, 1, 2):
-        raise ValueError("rank doit valoir 0, 1 ou 2 (recu: {0!r})".format(rank))
-    dtype = np.dtype(dtype)
-    if dtype not in (np.dtype(np.float32), np.dtype(np.float64)):
-        raise ValueError(
-            "dtype doit valoir np.float32 (defaut) ou np.float64 (recu: "
-            "{0!r})".format(dtype)
-        )
+        raise ValueError("rank must be 0, 1 or 2 (got: {0!r})".format(rank))
+    dtype = _check_dtype(dtype)
     if smooth:
         smooth_iter = int(smooth_iter)
         if smooth_iter < 1:
-            raise ValueError("smooth_iter doit valoir >= 1 (recu: {0!r})".format(
+            raise ValueError("smooth_iter must be >= 1 (got: {0!r})".format(
                 smooth_iter))
 
-    img = np.ascontiguousarray(img)
-    if img.ndim != 3:
-        raise ValueError("img doit etre 3D (recu {0}D)".format(img.ndim))
-
-    # Avertissement UNIQUE PAR APPEL, emis ici en Python et pas dans le kernel :
-    # dans `_smooth_scalar_impl` il serait declenche une fois par voxel, donc
-    # 78 722 fois sur le volume de reference. Placé apres `_check_radius`
-    # (une valeur invalide reste une ValueError, jamais un warning) et apres
-    # les autres controles (on n'avertit pas d'un appel qui va echouer), mais
-    # avant le calcul, pour que l'utilisateur l'ait lu sans attendre.
-    #
-    # `stacklevel=2` : le warning doit pointer vers la ligne qui APPELLE
-    # `local_orientation_field`, pas vers l'interieur de la fonction.
-    if smooth and radius in TENSOR_RADIUS_MODES:
-        warnings.warn(_tensor_radius_warning(radius), RuntimeWarning,
-                      stacklevel=2)
-
-    if n_dir > 2:
-        print("High number of tested directions to compute the directed distance "
-              "transform. It may take a long time to run!!")
+    img = _check_img(img)
+    _n_dir_warning(n_dir)
 
     vectors = np.ascontiguousarray(
         np.asarray(directions_endpoints(n_dir), dtype=np.float64))
+    coords = _resolve_coords(img, list_of_coords)
 
-    # `"auto"` est le vocabulaire du sidecar (cf. pymiam.io
-    # `summarize_list_of_coords`), et c'est ce que contient
-    # `parameters.list_of_coords`. L'accepter ici rend la recette de rejeu
-    # `local_orientation_field(**meta["parameters"])` litteralement
-    # executable, sans que l'appelant ait a connaitre une convention. Sans
-    # cela, la chaine "auto" etait iteree caractere par caractere et levait
-    # `invalid literal for int() with base 10: 'a'`. La normalisation se fait
-    # AVANT le dispatch sur None, sinon `"auto"` redevenait un iterable et
-    # tombait dans `list(...)`.
-    if isinstance(list_of_coords, str):
-        if list_of_coords != "auto":
-            raise ValueError(
-                "list_of_coords : seule la chaine \"auto\" est acceptee en "
-                "chaine, elle signifie « tous les voxels de l'objet » "
-                "(recu : {0!r})".format(list_of_coords)
-            )
-        list_of_coords = None
-
-    if list_of_coords is None:
-        coords = np.ascontiguousarray(
-            np.array(np.where(img > 0), dtype=np.int64).T)
-    else:
-        if not isinstance(list_of_coords, np.ndarray):
-            list_of_coords = list(list_of_coords)  # accepte les generateurs
-        coords = np.ascontiguousarray(
-            np.asarray(list_of_coords, dtype=np.int64).reshape(-1, 3))
-
-    print("{0} pixels à traiter".format(coords.shape[0]))
+    print("{0} pixels to process".format(coords.shape[0]))
 
     x = np.zeros(img.shape, dtype=dtype)
     y = np.zeros(img.shape, dtype=dtype)
     z = np.zeros(img.shape, dtype=dtype)
     scalars = np.zeros(img.shape, dtype=dtype)
 
-    # compute_half_chords recoit 2*max(shape) ; compute_segment_length est
-    # appele sans argument `limit` dans le py2, donc avec 0 (-> max(shape)).
+    # compute_half_chords gets 2*max(shape); compute_segment_length is
+    # called without a `limit`, i.e. 0 (-> max(shape)).
     limit_hc = float(2 * max(img.shape))
     limit_seg = 0.0
 
     field = _orientation_parallel if parallel else _orientation_serial
-    field(img, vectors, coords, rank, radius_code, limit_hc, limit_seg,
+    field(img, vectors, coords, rank, mode_code, limit_hc, limit_seg,
           x, y, z, scalars)
 
     name = {0: "minor axis", 1: "major axis", 2: "local orientation"}
-    print(radius, " and ", name[rank], "field computed in ", time.time() - t0, "s",
-          "(stockage", np.dtype(dtype).name, ", arithmetique float64)")
+    print(mode, " and ", name[rank], "field computed in ",
+          time.time() - t0, "s (storage", np.dtype(dtype).name,
+          ", float64 arithmetic)")
 
     if smooth:
         t1 = time.time()
         print("Smoothing")
-        if radius_code in (2, 3):
-            print("  mode de tenseur (", radius,
-                  ") : scalaire de la premiere passe conserve")
-        else:
-            print("  mode geometrique (", radius,
-                  ") : scalaire recalcule sur la direction lissee")
+        print("  geometric mode (", mode,
+              "): scalar recomputed on the smoothed direction")
 
-        # Cout assume : +3 volumes de stockage. float64 -> 56 octets/voxel au
-        # pic, float32 -> 28. A 512^3 : 7.5 Go -> 3.75 Go.
+        # Assumed cost: +3 volumes of storage. float64 -> 56 bytes per
+        # voxel at the peak, float32 -> 28. At 512^3: 7.5 GB -> 3.75 GB.
         x1 = np.zeros(img.shape, dtype=dtype)
         y1 = np.zeros(img.shape, dtype=dtype)
         z1 = np.zeros(img.shape, dtype=dtype)
-        # Les voxels absents de `coords` ne sont jamais ecrits par l'etage 1 :
-        # on recopie donc l'etat initial pour que le ping-pong les conserve.
+        # Voxels absent from `coords` are never written by stage 1:
+        # copy the initial state so the ping-pong preserves them.
         np.copyto(x1, x)
         np.copyto(y1, y)
         np.copyto(z1, z)
@@ -1123,17 +1000,142 @@ def local_orientation_field(img, list_of_coords=None, rank=2, radius="length",
             field_fn(img, coords, smoothsize, src_x, src_y, src_z,
                      dst_x, dst_y, dst_z)
 
-        # Apres la boucle, le champ lisse est dans `dst_*` quel que soit le
-        # nombre de tours (la parite decide du tampon, pas du resultat).
-        scalar_fn(img, vectors, coords, radius_code, limit_hc, limit_seg,
+        # After the loop the smoothed field is in `dst_*` whatever the
+        # number of turns (parity decides the buffer, not the result).
+        scalar_fn(img, vectors, coords, mode_code, limit_hc, limit_seg,
                   dst_x, dst_y, dst_z, scalars)
         x, y, z = dst_x, dst_y, dst_z
 
         print(" finished in ", time.time() - t1, "s (", smooth_iter,
-              "passe(s) de champ)")
+              "field pass(es))")
 
     print("Total computation time :", time.time() - t0)
     return x, y, z, scalars
+
+
+def anisotropy_field(img, list_of_coords=None, n_dir=2, parallel=True,
+                     dtype=np.float32, **kwargs):
+    """Anisotropy map of the local orientation tensor.
+
+    For every voxel of `list_of_coords`: march the `n_dir`
+    directions, build the orientation tensor of the endpoint cloud,
+    diagonalize it, and write the anisotropy
+
+        (lambda_max - lambda_mid) / (lambda_max + lambda_mid)
+
+    with lambda_mid <= lambda_max the two largest eigenvalues.
+
+    No smoothing: the map is a single pass, like every quantity that
+    is a function of the tensor itself.
+
+    Parameters
+    ----------
+    img, list_of_coords, n_dir, parallel, dtype
+        Same meaning as in :func:`local_orientation_field`.
+
+    Returns
+    -------
+    out : ndarray, shape img.shape, dtype `dtype`
+        0 outside the object. A voxel whose endpoint cloud is empty
+        (e.g. a single-voxel object) has all three eigenvalues equal
+        to 0 and therefore a NaN here.
+
+    Raises
+    ------
+    ValueError : unknown `mode` is not applicable here; invalid
+        `dtype`, `img.ndim != 3`.
+    TypeError : unexpected keyword argument.
+    """
+    t0 = time.time()
+
+    if kwargs:
+        raise TypeError(
+            "anisotropy_field() got an unexpected argument: {0}. "
+            "Accepted parameters: img, list_of_coords, n_dir, parallel, "
+            "dtype.".format(", ".join(sorted(repr(k) for k in kwargs)))
+        )
+
+    dtype = _check_dtype(dtype)
+    img = _check_img(img)
+    _n_dir_warning(n_dir)
+
+    vectors = np.ascontiguousarray(
+        np.asarray(directions_endpoints(n_dir), dtype=np.float64))
+    coords = _resolve_coords(img, list_of_coords)
+
+    print("{0} pixels to process".format(coords.shape[0]))
+
+    out = np.zeros(img.shape, dtype=dtype)
+    limit_hc = float(2 * max(img.shape))
+
+    field = _anisotropy_parallel if parallel else _anisotropy_serial
+    field(img, vectors, coords, limit_hc, out)
+
+    print("anisotropy field computed in ", time.time() - t0,
+          "s (storage", np.dtype(dtype).name, ", float64 arithmetic)")
+    return out
+
+
+def eigen_orientation_field(img, list_of_coords=None, n_dir=2,
+                            parallel=True, dtype=np.float32, **kwargs):
+    """Eigensystem of the local orientation tensor.
+
+    For every voxel of `list_of_coords`: march the `n_dir`
+    directions, build the orientation tensor of the endpoint cloud,
+    and write its three eigenvalues and its three eigenvectors.
+
+    No smoothing: the eigensystem is a single pass, like every
+    quantity that is a function of the tensor itself.
+
+    Parameters
+    ----------
+    img, list_of_coords, n_dir, parallel, dtype
+        Same meaning as in :func:`local_orientation_field`.
+
+    Returns
+    -------
+    eigenvalues : ndarray, shape (3,) + img.shape, dtype `dtype`
+        `eigenvalues[k]` is the field of the k-th eigenvalue,
+        sorted increasing at every voxel.
+    eigenvectors : ndarray, shape (3, 3) + img.shape, dtype `dtype`
+        `eigenvectors[k, :, i, j, m]` is the unit eigenvector of
+        `eigenvalues[k, i, j, m]`. The sign of an eigenvector is
+        arbitrary: only the axis it spans is meaningful.
+
+    Raises
+    ------
+    ValueError : invalid `dtype`, `img.ndim != 3`.
+    TypeError : unexpected keyword argument.
+    """
+    t0 = time.time()
+
+    if kwargs:
+        raise TypeError(
+            "eigen_orientation_field() got an unexpected argument: {0}. "
+            "Accepted parameters: img, list_of_coords, n_dir, parallel, "
+            "dtype.".format(", ".join(sorted(repr(k) for k in kwargs)))
+        )
+
+    dtype = _check_dtype(dtype)
+    img = _check_img(img)
+    _n_dir_warning(n_dir)
+
+    vectors = np.ascontiguousarray(
+        np.asarray(directions_endpoints(n_dir), dtype=np.float64))
+    coords = _resolve_coords(img, list_of_coords)
+
+    print("{0} pixels to process".format(coords.shape[0]))
+
+    eigenvals = np.zeros((3,) + img.shape, dtype=dtype)
+    eigenvecs = np.zeros((3, 3) + img.shape, dtype=dtype)
+    limit_hc = float(2 * max(img.shape))
+
+    field = _eigen_parallel if parallel else _eigen_serial
+    field(img, vectors, coords, limit_hc, eigenvals, eigenvecs)
+
+    print("eigensystem field computed in ", time.time() - t0,
+          "s (storage", np.dtype(dtype).name, ", float64 arithmetic)")
+    return eigenvals, eigenvecs
 
 
 # ---------------------------------------------------------------------------
@@ -1141,15 +1143,15 @@ def local_orientation_field(img, list_of_coords=None, rank=2, radius="length",
 # ---------------------------------------------------------------------------
 
 def build_parser():
-    """Construit le parseur d'arguments. Appele par `main()` seulement : au
-    niveau module, `parse_args()` rendait le fichier non importable."""
+    """Build the argument parser. Called by `main()` only: at module
+    level, `parse_args()` made the file unimportable."""
     parser = argparse.ArgumentParser(description="Compute Local Directions",
                                      fromfile_prefix_chars="@")
     parser.add_argument("-i", "--input", dest="input", default=None,
                         help="input binary filename (.vtk, .vti, .h5, .hdf5, .npy)")
     parser.add_argument("-o", "--output", dest="output", default=None,
                         help="output filename (.vtk, .vti, .h5, .hdf5, .npy). "
-                             "Defaut : l'entree avec l'extension .vtk")
+                             "Default: the input with the .vtk extension")
     parser.add_argument("--rank", dest="rank", default=2, type=int,
                         help="rank of the eigenvalue/eigenvector (0: minor axis, 1: major axis, 2: main orientation)")
     parser.add_argument("-n", "--ndir", dest="ndir", type=int, default=2,
@@ -1157,44 +1159,38 @@ def build_parser():
     parser.add_argument("-v", "--view", dest="view", action="store_true",
                         help="view the vector image")
     parser.add_argument("--box", dest="box", nargs=6, type=int,
-                        help="6 coordonnées du sous-volume")
+                        help="6 coordinates of the sub-volume")
     parser.add_argument("--mode", dest="mode", default="length",
-                        choices=["average", "eigenval", "length", "anisotropy"],
-                        help=("Grandeur scalaire écrite dans `scalars` ; l'axe "
-                              "est choisi par --rank, pour les quatre modes :"
-                              "\n-'length': demi-distance moyenne le long du "
-                              "vecteur propre de rang --rank"
-                              "\n-'average': rayon moyen d'Altendorf et al. 2009, "
-                              "demi-corde projetée sur le plan perpendiculaire "
-                              "à ce même vecteur"
-                              "\n-'eigenval': valeur propre de rang --rank"
-                              "\n-'anisotropy': ratio "
-                              "(eigenval[2]-eigenval[1])/(eigenval[2]+eigenval[1])"
-                              ", sans dimension (seul mode 3D)"))
+                        choices=["average", "length"],
+                        help=("scalar written to `scalars`; the axis is "
+                              "chosen by --rank, for both modes:\n"
+                              "-'length': mean half-distance along the "
+                              "eigenvector of rank --rank\n"
+                              "-'average': Altendorf et al. 2009 mean "
+                              "radius, the half-chord projected on the "
+                              "plane perpendicular to that same "
+                              "eigenvector"))
     parser.add_argument("--smooth", dest="smooth", action="store_true",
                         help="smooth the vector field")
     parser.add_argument("--smoothsize", dest="smoothsize", default=1, type=int,
                         help="size of the smoothing filter radius. Default 1 (i.e 3x3x3)")
-    parser.add_argument("--smoothmode", dest="smoothmode", default=None,
-                        help=argparse.SUPPRESS)
     parser.add_argument("--nometa", dest="nometa", action="store_true",
-                        help="ne pas ecrire le fichier d'accompagnement .json "
-                             "(par defaut il est ecrit, et il est ce qui rend le "
-                             "resultat interpretable)")
+                        help="do not write the companion .json file (by "
+                             "default it is written, and it is what makes "
+                             "the result interpretable)")
     return parser
 
 
 def _require(condition, message):
-    """`ValueError` si `condition` est faux. Message destine a la CLI."""
+    """`ValueError` if `condition` is false. Message intended for the
+    CLI."""
     if not condition:
         raise ValueError(message)
 
 
-#: Caracteres interdits dans un nom de fichier Windows. `:` en particulier est
-#: reserve au flux d'adresse (`C:`), et `[` `]` sont reserves aux noms courts
-#: 8.3. Le nom historique `BOX[4:20x4:20x4:20]-` du py2 est donc **invalide**
-#: sous Windows : vtk y repondait `Unable to open file` sans lever, et l'echec
-#: n'apparait qu'a la relecture, apres le calcul.
+#: Characters forbidden in a Windows file name. `:` in particular is
+#: reserved for the drive letter (`C:`), and `[` `]` are reserved for
+#: 8.3 short names.
 _ILLEGAL_FILENAME_CHARS = '<>:"/\\|?*'
 
 _FILENAME_TRANSLATION = {ord(char): "_" for char in _ILLEGAL_FILENAME_CHARS}
@@ -1202,28 +1198,30 @@ _FILENAME_TRANSLATION.update({ord("["): "_", ord("]"): "_"})
 
 
 def safe_filename(text):
-    """Remplace par `_` tout caractere interdit dans un nom de fichier.
+    """Replace by `_` every character forbidden in a file name.
 
-    Le contenu reste lisible (`BOX_4_20x4_20x4_20_-`), la transformation est
-    deterministe et sans perte d'information sur les coordonnees du
-    sous-volume, qui restent dans le sidecar en toutes lettres.
+    The content stays readable (`BOX_4_20x4_20x4_20_-`), the
+    transformation is deterministic and loses no information on the
+    sub-volume coordinates, which remain in the sidecar in plain
+    words.
     """
     return str(text).translate(_FILENAME_TRANSLATION)
 
 
 def illegal_output_chars(path):
-    """Caracteres interdits dans un chemin de sortie, et disque demande.
+    """Forbidden characters in an output path, and the requested drive.
 
-    Deux pieges Windows que `os.path.basename` ne revele pas :
+    Two Windows traps that `os.path.basename` does not reveal:
 
-    * `os.path.basename("a:b.vtk")` vaut `"b.vtk"` -- `splitdrive` a lu le `:`
-      comme la lettre du disque `a:`. Un controle porte sur le seul basename
-      laisse donc passer un chemin invalide.
-    * `os.path.join(cwd, "a:b.vtk")` **ignore** le disque demande et ecrit dans
-      le repertoire courant : un disque etrange passe silencieusement ailleurs.
+    * `os.path.basename("a:b.vtk")` is `"b.vtk"` -- `splitdrive`
+      read the `:` as the drive letter `a:`. A check on the basename
+      alone therefore lets an invalid path through.
+    * `os.path.join(cwd, "a:b.vtk")` **ignores** the requested drive
+      and writes in the current directory: an exotic drive silently
+      lands elsewhere.
 
-    On controle donc le chemin **entier**, separateurs et lettre de lecteur
-    exclus, et on rend la lettre de lecteur pour qu'elle puisse etre refusee.
+    The whole path is therefore checked, separators and drive letter
+    excluded, and the drive letter is returned so it can be rejected.
     """
     drive, body = os.path.splitdrive(os.fspath(path))
     body = body.replace(os.sep, "")
@@ -1233,91 +1231,79 @@ def illegal_output_chars(path):
 
 
 def check_options(options):
-    """Valide les options **avant** toute lecture de fichier.
+    """Validate the options **before** any file read.
 
-    Le py2 ne validait rien : une extension non reconnue produisait un
-    `print("Unrecognized file extension")` puis un `UnboundLocalError`, et
-    `--ndir 0` divisait par zero dans `angle_projection` (`4*n` = 0). Ici chaque
-    erreur a un message et un code de sortie.
+    Every error has a message and an exit code: an unrecognized
+    extension or `--ndir 0` (a division by zero in
+    `angle_projection`) must not surface as a crash.
 
-    Ne touche pas au numerique : seules les entrees impossibles sont refusees.
+    Does not touch the numerics: only impossible inputs are rejected.
     """
-    # Import differe : `pymiam.io` est un module de la maison, mais l'importer
-    # execute `pymiam/__init__.py`, donc tout le package. Ce module doit rester
-    # importable avec seulement numpy + numba (cf. docs/API.md section 1).
+    # Delayed import: `pymiam.io` is a module of the package, but
+    # importing it executes `pymiam/__init__.py`, hence the whole
+    # package. This module must stay importable with only numpy +
+    # numba (cf. docs/API.md section 1).
     from pymiam import io as _io
 
-    _require(options.input is not None, "--input/-i est obligatoire")
+    _require(options.input is not None, "--input/-i is mandatory")
     _require(os.path.isfile(options.input),
-             "fichier d'entree introuvable : {0!r}".format(options.input))
+             "input file not found: {0!r}".format(options.input))
     ext_in = os.path.splitext(options.input)[1].lower()
     _require(ext_in in _io.SUPPORTED_EXTENSIONS,
-             "extension d'entree non reconnue : {0!r} (fichier {1!r}). "
-             "Extensions acceptees : {2}".format(
+             "unrecognized input extension: {0!r} (file {1!r}). "
+             "Accepted extensions: {2}".format(
                  ext_in, options.input,
                  ", ".join(_io.SUPPORTED_EXTENSIONS)))
     if options.output is not None:
         ext_out = os.path.splitext(options.output)[1].lower()
         _require(ext_out in _io.SUPPORTED_EXTENSIONS,
-                 "extension de sortie non reconnue : {0!r}. Extensions "
-                 "acceptees : {1}".format(
+                 "unrecognized output extension: {0!r}. Accepted "
+                 "extensions: {1}".format(
                      ext_out, ", ".join(_io.SUPPORTED_EXTENSIONS)))
-        # Le nom vient de l'utilisateur, donc vtk peut echouer en silence
-        # (`Unable to open file`) sur un caractere interdit. On le dit
-        # maintenant plutot qu'a la relecture, apres le calcul.
+        # The name comes from the user, so vtk can fail silently
+        # (`Unable to open file`) on a forbidden character. Say it
+        # now rather than on read, after the computation.
         illegal, drive = illegal_output_chars(options.output)
         _require(not illegal,
-                 "nom de sortie {0!r} : caractere(s) interdit(s) sous "
-                 "Windows {1}. Utiliser des '_'.".format(options.output, illegal))
+                 "output name {0!r}: forbidden character(s) under "
+                 "Windows {1}. Use '_'.".format(options.output, illegal))
         here = os.path.splitdrive(os.getcwd())[0].rstrip(":").upper()
         _require(not drive or drive.rstrip(":").upper() == here,
-                 "nom de sortie {0!r} : chemin relatif au disque {1!r} non "
-                 "supporte, la sortie est ecrite sur le disque {2!r}".format(
+                 "output name {0!r}: relative path to drive {1!r} not "
+                 "supported, the output is written on drive {2!r}".format(
                      options.output, drive, here))
     _require(options.rank in (0, 1, 2),
-             "--rank doit valoir 0, 1 ou 2 (recu : {0!r})".format(options.rank))
+             "--rank must be 0, 1 or 2 (got: {0!r})".format(options.rank))
     _require(options.ndir >= 1,
-             "--ndir doit valoir >= 1 (recu : {0!r})".format(options.ndir))
+             "--ndir must be >= 1 (got: {0!r})".format(options.ndir))
     _require(options.smoothsize >= 0,
-             "--smoothsize doit valoir >= 0 (recu : {0!r})".format(
+             "--smoothsize must be >= 0 (got: {0!r})".format(
                  options.smoothsize))
-    # `--smoothmode` est enregistre avec `default=None` uniquement pour pouvoir
-    # nommer le parametre dans le message d'erreur : argparse se contente sinon
-    # de "unrecognized arguments", ce qui ne dit rien du remplacement.
-    _require(options.smoothmode is None,
-             "--smoothmode n'existe plus. C'est --mode qui s'applique aux deux "
-             "passes, avant et après lissage : un mode géométrique ('length', "
-             "'average') est recalculé sur la direction lissée, un mode de "
-             "tenseur ('eigenval', 'anisotropy') conserve la valeur de la "
-             "première passe. Ancienne valeur -> nouveau --mode : 'length' -> "
-             "--mode length, 'radius' -> --mode average, 'no' -> --mode "
-             "eigenval (ou anisotropy). 'maxlength' et 'minlength' (le plus "
-             "long / le plus court des deux côtés de la corde) n'ont aucun "
-             "équivalent : utilisez --rank 0 ou --rank 1 si l'intention était "
-             "un axe.")
+    _require(options.mode in MODE_CODES,
+             "--mode must be one of {0} (got: {1!r})".format(
+                 sorted(MODE_CODES), options.mode))
     if options.box is not None:
         _require(all(options.box[i] < options.box[i + 1]
                      for i in (0, 2, 4)),
-                 "--box mal ordonne : il faut i0 < i1, j0 < j1, k0 < k1 "
-                 "(recu : {0})".format(options.box))
+                 "--box is unordered: i0 < i1, j0 < j1, k0 < k1 "
+                 "expected (got: {0})".format(options.box))
 
 
 def output_base_name(options, ofilename):
-    """Nom de base commun aux deux fichiers de sortie.
+    """Common base name of the two output files.
 
-    Le py2 produisait `VEC-R2-...vtk` et `SCALAR-R2-...vtk`, donc **deux** noms
-    pour un seul calcul. Un sidecar par nom de base aurait alors produit deux
-    JSON identiques, ou pire un seul JSON mal nomme : on garde donc un seul nom
-    de base, `FIELD-R<rank>-`, suivi des memes prefixes qu'avant
-    (`SMOOTHED-`, `BOX[..]-`), et `write_orientation_field` en derive
-    `-vectors` / `-scalars` + `FIELD-R<rank>-....json`.
+    One base name per run, `FIELD-R<rank>-`, prefixed with
+    `SMOOTHED-` and/or `BOX[..]-` when applicable: a single
+    computation must produce a single sidecar, and
+    `write_orientation_field` derives `-vectors` / `-scalars` and
+    `FIELD-R<rank>-....json` from it.
 
-    Le tag `BOX[..]` passe par :func:`safe_filename` : les crochets et le
-    deux-points du nom historique sont interdits sous Windows (mesure : vtk
-    repondait `Unable to open file` et l'echec n'apparait qu'a la relecture).
-    Le nom de sortie fourni par l'utilisateur n'est, lui, **pas** assaini :
-    `check_options` l'a deja refuse s'il contient un caractere interdit, donc
-    le renommer ici serait une surprise.
+    The `BOX[..]` tag goes through :func:`safe_filename`: brackets
+    and colons are forbidden in Windows file names (vtk answers
+    `Unable to open file` and the failure only appears on read,
+    after the computation). The user-provided output name is **not**
+    sanitized: `check_options` already rejected it if it contains a
+    forbidden character, so renaming it here would be a surprise.
     """
     name = ("SMOOTHED-" if options.smooth else "") + ofilename
     if options.box is not None:
@@ -1328,74 +1314,69 @@ def output_base_name(options, ofilename):
 
 
 def run(options):
-    """Execute un run complet : lecture, calcul, ecriture, sidecar.
+    """Run a complete run: read, compute, write, sidecar.
 
-    Recette d'entree, dans cet ordre -- c'est celle que le sidecar enregistre et
-    que `pymiam.io.rebuild_input` rejoue :
+    Input recipe, in this order -- it is what the sidecar records
+    and what `pymiam.io.rebuild_input` replays:
 
-        lire -> sous-volume `--box` -> binariser -> border de 1 voxel de fond
+        read -> `--box` sub-volume -> binarize -> 1-voxel background
+        border
 
-    Le bord vaut **1** voxel, comme dans le pilote d'origine, et il n'est pas
-    cosmetique : `limit = 2 * max(img.shape)` dans le kernel, donc le nombre de
-    pas de marche -- donc la demi-corde -- en depend.
+    The border is **1** voxel, and it is not cosmetic:
+    `limit = 2 * max(img.shape)` in the kernel, so the march step
+    count -- hence the half-chord -- depends on it.
 
-    Binarisation : le py2 ecrivait `input_image % 2`, c'est-a-dire un **modulo**,
-    pas une normalisation. `255 % 2 == 1` et `254 % 2 == 0`, et surtout
-    `128 % 2 == 0` : sur une image 0-255 cela ne conserve que la parite des
-    niveaux de gris, ce qui est un bruit, pas une segmentation. La politique
-    retenue est celle qui fonctionne sur les deux cas :
-    `0 <= min et max <= 1` -> l'image est **deja binaire**, on la prend telle
-    quelle ; sinon on seuilise a `> 127`. C'est un changement de sortie de la
-    CLI par rapport au py2 -- mais la sortie du py2 n'etait pas un resultat, et
-    `local_orientation_field` n'est pas touche.
+    Binarization policy: `0 <= min and max <= 1` -> the image is
+    **already binary**, taken as-is; otherwise threshold at `> 127`.
     """
-    from pymiam import io as _io          # pymiam.io, pas `pymtools` (absent)
+    from pymiam import io as _io          # pymiam.io
 
     check_options(options)
 
     raw = _io.read_image(options.input)
     if raw.ndim == 2:
-        # Le py2 avait une branche 2D (`image[1:-1, 1:-1] = input_image`) qui
-        # produisait un volume 2D, rejete ensuite par le calcul
-        # ("img doit etre 3D") : la branche etait morte. On promeut en (nx, ny, 1).
+        # Promote a 2-D image to (nx, ny, 1): a 2-D volume is
+        # rejected by the computation ("img must be 3-D").
         raw = raw[:, :, np.newaxis]
     _require(raw.ndim == 3,
-             "l'image d'entree doit etre 2D ou 3D ; lu : {0}D".format(raw.ndim))
+             "the input image must be 2D or 3D; read: {0}D".format(raw.ndim))
 
     if options.box is not None:
         shape = raw.shape
         _require(all(0 <= options.box[i] < options.box[i + 1] <= shape[i // 2]
                      for i in (0, 2, 4)),
-                 "--box {0} hors des bornes de l'image de forme {1}".format(
-                     options.box, shape))
+                 "--box {0} is out of bounds for the image of shape "
+                 "{1}".format(options.box, shape))
         cropped = _io.apply_box(raw, options.box)
     else:
         cropped = raw
 
     normalization = _io.resolve_binary_policy(cropped)
     binary = _io.binarize(cropped, normalization)
-    # 1 voxel de fond de chaque cote : sans lui, la detection de sortie de la
-    # marche tronque les demie-cordes des voxels qui touchent le bord du volume.
+    # 1 voxel of background on each side: without it, the exit
+    # detection of the march truncates the half-chords of the voxels
+    # touching the border of the volume.
     image = np.zeros(tuple(int(s) + 2 for s in binary.shape), dtype=np.uint8)
     image[1:-1, 1:-1, 1:-1] = binary
 
-    # `radius` est le mode des DEUX passes : plus aucune correction silencieuse
-    # n'est appliquee, donc le sidecar decrit exactement ce qui a ete calcule.
-    radius = options.mode
+    # `mode` is the mode of BOTH passes: no silent correction is
+    # applied, so the sidecar describes exactly what was computed.
+    mode = options.mode
 
     parameters = {
         "rank": int(options.rank),
-        "radius": radius,
+        "mode": mode,
         "n_dir": int(options.ndir),
         "smooth": bool(options.smooth),
         "smoothsize": int(options.smoothsize),
-        # Valeurs effectives de l'API figee : la CLI ne les expose pas, donc
-        # elles sont reprises de ses defauts. Ecrites explicitement pour que la
-        # reconstruction depuis le JSON soit exacte sans connaitre les defauts.
+        # Effective values of the API: the CLI does not expose them,
+        # so they are taken from its defaults. Written explicitly so
+        # that reconstruction from the JSON is exact without knowing
+        # the defaults.
         "parallel": True,
         "smooth_iter": 1,
         "dtype": "float32",
-        # `None` -> tous les voxels de l'objet. Jamais la liste.
+        # `None` -> every voxel of the object. Never the list.
         "list_of_coords": "auto",
     }
 
@@ -1407,7 +1388,7 @@ def run(options):
             pad_before_compute=1, pad_value=0, input_dtype=np.uint8)
 
     x, y, z, scalars = local_orientation_field(
-        img=image, rank=options.rank, radius=radius, n_dir=options.ndir,
+        img=image, rank=options.rank, mode=mode, n_dir=options.ndir,
         smooth=options.smooth, smoothsize=options.smoothsize)
 
     print("Saving files...")
@@ -1422,22 +1403,23 @@ def run(options):
     if parent and not os.path.isdir(parent):
         os.makedirs(parent, exist_ok=True)
 
-    # On rend au volume d'origine : le bord de calcul n'est pas un resultat.
+    # Back to the original volume: the computation border is not a
+    # result.
     crop = (slice(1, -1), slice(1, -1), slice(1, -1))
     written = _io.write_orientation_field(
         out_path, x[crop], y[crop], z[crop], scalars[crop], metadata)
 
-    print("  vecteur  :", written["vector"])
-    print("  scalaire :", written["scalar"])
+    print("  vector  :", written["vector"])
+    print("  scalar  :", written["scalar"])
     if written["metadata"] is not None:
-        print("  metadonnees :", written["metadata"])
+        print("  metadata :", written["metadata"])
         report = _io.verify_run_metadata(written["metadata"],
-                                        input_path=options.input)
-        print("  verification de l'entree :", report["path"],
-              "ok =", report["ok"], "(", report["checked"], "controles, ",
-              report["skipped"], "skales)")
+                                         input_path=options.input)
+        print("  input verification :", report["path"],
+              "ok =", report["ok"], "(", report["checked"], "checks, ",
+              report["skipped"], "skipped)")
     else:
-        print("  metadonnees : --nometa, aucun sidecar ecrit")
+        print("  metadata : --nometa, no sidecar written")
 
     if options.view:
         from mayavi import mlab
@@ -1452,7 +1434,7 @@ def run(options):
 
 
 def main(argv=None):
-    """Point d'entree CLI. `argv` injectable pour l'appeler depuis un test."""
+    """CLI entry point. `argv` injectable to call it from a test."""
     parser = build_parser()
     options = parser.parse_args(argv)
     print(options)
@@ -1460,9 +1442,8 @@ def main(argv=None):
     try:
         run(options)
     except (ValueError, OSError) as exc:
-        # `parser.error` = usage + message sur stderr + sortie 2. Le py2 laissait
-        # remonter un `UnboundLocalError` ou une `ZeroDivisionError` selon la
-        # faute ; ici il n'y a pas de chemin qui echoue silencieusement.
+        # `parser.error` = usage + message on stderr + exit 2: no
+        # path fails silently.
         parser.error(str(exc))
 
 

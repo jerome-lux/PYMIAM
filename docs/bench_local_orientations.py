@@ -1,19 +1,28 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Reference Python pure + banc de mesure du port numba de local_orientations.
+"""Pure-Python reference + benchmark of the numba port of local_orientations.
 
-weave ne tourne pas sous Python 3.13 : il n'existe AUCUNE baseline executable
-du code d'origine. La seule baseline honnete est donc une reimplementation
-independante du meme algorithme de marche, ecrite ici en Python/NumPy pur
-(sans numba). Elle sert a la fois de reference de vitesse et de reference
-numerique.
+weave does not run under Python 3.13: there is NO executable
+baseline of the original code. The only honest baseline is an
+independent reimplementation of the same march algorithm, written
+here in pure Python/NumPy (no numba). It serves both as a speed
+reference and as a numerical reference.
 
-Usage :
+The public API being verified:
+
+* ``local_orientation_field(img, ..., rank, mode)`` -- the
+  orientation field, ``mode`` in {"length", "average"};
+* ``eigen_orientation_field(img, ...)`` -- the eigensystem of the
+  local orientation tensor (no smoothing, single pass);
+* ``anisotropy_field(img, ...)`` -- the anisotropy map
+  (lambda_max - lambda_mid) / (lambda_max + lambda_mid), also a
+  single pass.
+
+Usage:
     python docs/bench_local_orientations.py --all
 
-Ne fait PAS partie de `pymiam` : c'est un outil de developpement.
+NOT part of `pymiam`: this is a development tool.
 """
-from __future__ import division
 
 import argparse
 import math
@@ -28,24 +37,25 @@ _ROOT = os.path.dirname(_HERE)
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-from pymiam.TODOconvert_from27_to_3 import local_orientations as lo  # noqa: E402
+from pymiam import local_orientations as lo  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
-# Lecture du volume de reference
+# Reading the reference volume
 # ---------------------------------------------------------------------------
 
 DEFAULT_VTK = r"C:\Users\jerom\Nextcloud\Codes\python27\local-directions\FILLED-PM5S-Etat0-100x100x100.vtk"
 
 
 def read_vtk_uint8(path):
-    """Lecteur minimal de VTK legacy BINARY STRUCTURED_POINTS, uint8.
+    """Minimal reader for VTK legacy BINARY STRUCTURED_POINTS, uint8.
 
-    Les donnees sont stockees en ordre Fortran (l'axe X varie le plus vite),
-    d'ou le reshape(order='F').
+    The data is stored in Fortran order (the X axis varies
+    fastest), hence the reshape(order='F').
 
-    Priorite a `tests/data/FILLED-PM5S-Etat0-100x100x100.vtk` si l'equipe de
-    tests l'a deposee la, sinon on retombe sur le chemin de l'archive py2.
+    Prefer `tests/data/FILLED-PM5S-Etat0-100x100x100.vtk` if the
+    test team deposited it there, otherwise fall back to the py2
+    archive path.
     """
     raw = open(path, "rb").read()
     head = raw[:4096]
@@ -53,7 +63,7 @@ def read_vtk_uint8(path):
     if marker < 0:
         marker = head.find(b"SCALARS")
     if marker < 0:
-        raise ValueError("SCALARS/COLOR_SCALARS introuvable : %s" % path)
+        raise ValueError("SCALARS/COLOR_SCALARS not found: %s" % path)
     eol = head.find(b"\n", marker)
     dims = None
     for line in head[:marker].split(b"\n"):
@@ -62,23 +72,24 @@ def read_vtk_uint8(path):
             dims = [int(p) for p in parts[1:4]]
             break
     if dims is None:
-        raise ValueError("DIMENSIONS introuvable : %s" % path)
+        raise ValueError("DIMENSIONS not found: %s" % path)
     n = int(np.prod(dims))
-    # L'entete est completee par des octets de remplissage : le jeu de donnees
-    # commence a (taille_fichier - n) octets.
+    # The header is padded: the dataset starts at
+    # (file size - n) bytes.
     arr = np.frombuffer(raw, dtype=np.uint8, count=n, offset=len(raw) - n)
     return np.ascontiguousarray(arr.reshape(dims, order="F")), dims
 
 
 # ---------------------------------------------------------------------------
-# Reference Python pur -- meme algorithme que le kernel numba
+# Pure-Python reference -- the same algorithm as the numba kernel
 # ---------------------------------------------------------------------------
 
 def ref_walk_pair(img, origin, v, limit):
-    """Marche le long de +v puis de -v. Retourne (demi-corde +v, demi-corde -v).
+    """March along +v then along -v. Returns (half-chord +v, half-chord -v).
 
-    Traduction directe du bloc `inline()` du py2 (avec les corrections listees
-    dans le rapport de jalon A : dist en flottant, hors-image = fond).
+    Direct translation of the py2 `inline()` block (with the fixes
+    listed in the milestone-A report: float distance, out-of-image
+    = background).
     """
     nx, ny, nz = img.shape
     if limit == 0.0:
@@ -131,7 +142,7 @@ def ref_walk_pair(img, origin, v, limit):
 
 
 def ref_half_chords(img, origin, vectors, limit):
-    """(2n, 3) avec les lignes n..2n-1 opposees aux lignes 0..n-1."""
+    """(2n, 3) with rows n..2n-1 the opposites of rows 0..n-1."""
     n = vectors.shape[0]
     hc = np.empty((2 * n, 3), dtype=np.float64)
     for k in range(n):
@@ -166,41 +177,34 @@ def ref_average_radius(hc, vectors, v, avg=1):
     return d
 
 
-def ref_voxel(img, origin, vectors, rank, radius, limit_hc, limit_seg):
-    """(vx, vy, vz, d) pour un voxel, en Python pur."""
+def ref_eigensystem(img, origin, vectors, limit_hc):
+    """Orientation tensor eigensystem of one voxel, pure Python."""
+    hc = ref_half_chords(img, origin, vectors, limit_hc)
+    return lo.orientation_tensor(hc)
+
+
+def ref_scalar(img, origin, vectors, rank, mode, limit_hc, limit_seg):
+    """The scalar of `mode` for one voxel, pure Python."""
     hc = ref_half_chords(img, origin, vectors, limit_hc)
     eigenval, eigenvec = lo.orientation_tensor(hc)
-
     v = eigenvec[:, rank].astype(np.float64)
-    ox, oy, oz = float(origin[0]), float(origin[1]), float(origin[2])
 
-    if radius == "max":
-        idx = 1
-    elif radius == "min":
-        idx = 0
-    elif radius == "length":
-        idx = 2
-    else:
-        idx = None
-
-    if idx is not None:
-        l1, l2 = ref_walk_pair(img, origin, eigenvec[:, idx], limit_seg)
-        d = (l1 + l2) / 2.0
-    elif radius == "eigenval":
-        d = float(eigenval[rank])
-    elif radius == "anisotropy":
-        d = float((eigenval[2] - eigenval[1]) / (eigenval[2] + eigenval[1]))
-    elif radius == "average":
-        d = ref_average_radius(hc, vectors, eigenvec[:, 2].astype(np.float64), 1)
-    else:
-        raise ValueError(radius)
-
-    return float(v[0]), float(v[1]), float(v[2]), float(d)
+    if mode == "length":
+        l1, l2 = ref_walk_pair(img, origin, v, limit_seg)
+        return (l1 + l2) / 2.0
+    if mode == "average":
+        return ref_average_radius(hc, vectors, v, 1)
+    if mode == "eigenval":
+        return float(eigenval[rank])
+    if mode == "anisotropy":
+        return float((eigenval[2] - eigenval[1])
+                     / (eigenval[2] + eigenval[1]))
+    raise ValueError(mode)
 
 
-def ref_field(img, coords, vectors, rank=2, radius="length",
+def ref_field(img, coords, vectors, rank=2, mode="length",
               limit_hc=None, limit_seg=0.0):
-    """Champ complet (x, y, z, scalars) par la reference Python pure."""
+    """Full field (x, y, z, scalars) by the pure-Python reference."""
     if limit_hc is None:
         limit_hc = float(2 * max(img.shape))
     shape = img.shape
@@ -210,36 +214,25 @@ def ref_field(img, coords, vectors, rank=2, radius="length",
     s = np.zeros(shape)
     for c in coords:
         c = (int(c[0]), int(c[1]), int(c[2]))
-        vx, vy, vz, d = ref_voxel(img, c, vectors, rank, radius, limit_hc, limit_seg)
-        x[c] = vx
-        y[c] = vy
-        z[c] = vz
+        hc = ref_half_chords(img, c, vectors, limit_hc)
+        eigenval, eigenvec = lo.orientation_tensor(hc)
+        v = eigenvec[:, rank].astype(np.float64)
+        d = ref_scalar(img, c, vectors, rank, mode,
+                       limit_hc, limit_seg)
+        x[c] = v[0]
+        y[c] = v[1]
+        z[c] = v[2]
         s[c] = d
     return x, y, z, s
 
 
 # ---------------------------------------------------------------------------
-# Verification croisee
+# Cross-check
 # ---------------------------------------------------------------------------
 
-def cross_check(img, n_samples=200, seed=0, modes=None):
-    """Compare le kernel numba a la reference Python sur un echantillon de
-    voxels, pour tous les modes de rayon et tous les rangs.
-
-    Comparaison des vecteurs par |produit scalaire| : le signe d'un vecteur
-    propre est indetermine, et, dans un sous-espace degenere, sa direction
-    elle-meme n'est pas determinee par les donnees.
-    """
-    modes = modes or ["length", "average", "min", "max", "eigenval", "anisotropy"]
-    obj = np.array(np.where(img > 0), dtype=np.int64).T
-    rng = np.random.default_rng(seed)
-    if obj.shape[0] > n_samples:
-        obj = obj[rng.choice(obj.shape[0], size=n_samples, replace=False)]
-    vectors = np.asarray(lo.directions_endpoints(2), dtype=np.float64)
-    limit_hc = float(2 * max(img.shape))
-
-    # ecart relatif entre les deux plus petites valeurs propres : quantifie la
-    # degenerescence qui rend le rang 0/1 indetermine.
+def _gap_report(img, obj, vectors, limit_hc):
+    """Relative gap between the two smallest eigenvalues: quantifies
+    the degeneracy that makes rank 0/1 indeterminate."""
     gaps = []
     for c in obj:
         ct = (int(c[0]), int(c[1]), int(c[2]))
@@ -247,80 +240,159 @@ def cross_check(img, n_samples=200, seed=0, modes=None):
         w, _ = lo.orientation_tensor(hc)
         gaps.append((w[1] - w[0]) / max(w[2], 1e-30))
     gaps = np.asarray(gaps)
-    print("cross-check : %d voxels, modes=%s" % (obj.shape[0], modes))
-    print("   ecart relatif (lam1-lam0)/lam2 : median=%.3e max=%.3e"
+    print("   relative gap (lam1-lam0)/lam2 : median=%.3e max=%.3e"
           % (np.median(gaps), gaps.max()))
 
+
+def cross_check(img, n_samples=200, seed=0, modes=None):
+    """Compare the numba kernels to the pure-Python reference on a
+    sample of voxels, for both geometric modes and both ranks, plus
+    the two tensor-derived single-pass functions.
+
+    Vector comparison by |dot product|: the sign of an eigenvector
+    is indeterminate, and, in a degenerate subspace, its direction
+    itself is not determined by the data.
+    """
+    modes = modes or ["length", "average"]
+    obj = np.array(np.where(img > 0), dtype=np.int64).T
+    rng = np.random.default_rng(seed)
+    if obj.shape[0] > n_samples:
+        obj = obj[rng.choice(obj.shape[0], size=n_samples, replace=False)]
+    vectors = np.asarray(lo.directions_endpoints(2), dtype=np.float64)
+    limit_hc = float(2 * max(img.shape))
+
+    print("cross-check : %d voxels, modes=%s" % (obj.shape[0], modes))
+    _gap_report(img, obj, vectors, limit_hc)
+
     ok = True
+
+    # --- local_orientation_field : every rank, every geometric mode
+    # Tolerances: the kernels store float32, the reference is
+    # float64. One ulp of float32 is 1.2e-7, so a stored unit
+    # vector deviates from its float64 self by ~1e-7 in |cos|,
+    # and a stored eigenvalue of magnitude ~18 by ~2e-6.
+    VEC_TOL = 1e-6
     for rank in (0, 1, 2):
         for mode in modes:
             x, y, z, s = lo.local_orientation_field(
-                img, list_of_coords=obj, rank=rank, radius=mode, parallel=True)
+                img, list_of_coords=obj, rank=rank, mode=mode,
+                parallel=True)
             dots = []
             ds = 0.0
             for c in obj:
                 ct = (int(c[0]), int(c[1]), int(c[2]))
-                rx, ry, rz, rd = ref_voxel(img, ct, vectors, rank, mode,
-                                           limit_hc, 0.0)
+                rx, ry, rz, rd = _ref_voxel_full(
+                    img, ct, vectors, rank, mode, limit_hc, 0.0)
                 dots.append(rx * x[ct] + ry * y[ct] + rz * z[ct])
                 ds = max(ds, abs(rd - s[ct]))
             dots = np.asarray(dots)
-            # signe exact oppose dans tous les cas -> donnees valides
-            vec_ok = bool(np.abs(np.abs(dots) - 1.0).max() < 1e-9)
+            # exactly opposite sign in every case -> valid data
+            vec_ok = bool(np.abs(np.abs(dots) - 1.0).max() < VEC_TOL)
             flips = int(np.count_nonzero(dots < 0))
-            # Le scalaire des modes 'min'/'max'/'length' est invariant par
-            # rotation dans le sous-espace degenere uniquement si la
-            # degenerescence est nulle ; on tolere 1e-9 quand les deux
-            # vecteurs sont colineaires, sinon on signale.
+            # The scalar of the geometric modes is invariant under
+            # rotation in the degenerate subspace only if the
+            # degeneracy is zero; 1e-9 is tolerated when the two
+            # vectors are collinear, otherwise it is reported.
             scal_ok = ds < 1e-9
-            print("   rank=%d radius=%-10s  |1-|dot||max=%.3e  opposes=%2d/%d"
+            print("   rank=%d mode=%-10s  |1-|dot||max=%.3e  opposites=%2d/%d"
                   "  |ds|max=%.3e  %s"
                   % (rank, mode, np.abs(np.abs(dots) - 1.0).max(), flips,
-                     dots.size, ds, "OK" if (vec_ok and scal_ok) else "ECART"))
+                     dots.size, ds, "OK" if (vec_ok and scal_ok) else "GAP"))
             ok = ok and vec_ok and scal_ok
+
+    # --- eigen_orientation_field : eigensystem, single pass
+    eigenvals, eigenvecs = lo.eigen_orientation_field(
+        img, list_of_coords=obj, n_dir=2, parallel=True)
+    val_ok = True
+    vec_ok = True
+    ds = 0.0
+    for c in obj:
+        ct = (int(c[0]), int(c[1]), int(c[2]))
+        w, v = ref_eigensystem(img, ct, vectors, limit_hc)
+        for k in range(3):
+            scale = max(1.0, abs(float(w[k])))
+            ds = max(ds, abs(float(eigenvals[k][ct]) - float(w[k]))
+                     / scale)
+            # a tuple inside a subscript would index a single axis:
+            # spell the three voxel indices out.
+            dot = abs(float(np.dot(
+                eigenvecs[k, :, ct[0], ct[1], ct[2]], v[:, k])))
+            vec_ok = vec_ok and abs(dot - 1.0) < VEC_TOL
+    val_ok = ds < 1e-6
+    print("   eigen_orientation_field : rel |d lam|max=%.3e  "
+          "eigenvectors |cos| dev < %.0e : %s  %s"
+          % (ds, VEC_TOL, vec_ok, "OK" if (val_ok and vec_ok) else "GAP"))
+    ok = ok and val_ok and vec_ok
+
+    # --- anisotropy_field : (lam2 - lam1) / (lam2 + lam1), single pass
+    aniso = lo.anisotropy_field(img, list_of_coords=obj, n_dir=2,
+                                parallel=True)
+    ds = 0.0
+    for c in obj:
+        ct = (int(c[0]), int(c[1]), int(c[2]))
+        w, _ = ref_eigensystem(img, ct, vectors, limit_hc)
+        ref = (w[2] - w[1]) / (w[2] + w[1])
+        ds = max(ds, abs(float(aniso[ct]) - float(ref)))
+    aniso_ok = ds < 1e-6
+    print("   anisotropy_field : |ds|max=%.3e  %s"
+          % (ds, "OK" if aniso_ok else "GAP"))
+    ok = ok and aniso_ok
+
     return ok
 
 
+def _ref_voxel_full(img, origin, vectors, rank, mode, limit_hc,
+                    limit_seg):
+    """(vx, vy, vz, d) for one voxel, pure Python."""
+    hc = ref_half_chords(img, origin, vectors, limit_hc)
+    eigenval, eigenvec = lo.orientation_tensor(hc)
+    v = eigenvec[:, rank].astype(np.float64)
+    d = ref_scalar(img, origin, vectors, rank, mode, limit_hc,
+                   limit_seg)
+    return float(v[0]), float(v[1]), float(v[2]), float(d)
+
+
 # ---------------------------------------------------------------------------
-# Banc de mesure
+# Benchmark
 # ---------------------------------------------------------------------------
 
-def bench_field(img, radius="length", parallel=True, repeat=3, label=""):
+def bench_field(img, mode="length", parallel=True, repeat=3, label=""):
     coords = np.array(np.where(img > 0), dtype=np.int64).T
     t = []
     for _ in range(repeat):
         t0 = time.perf_counter()
-        lo.local_orientation_field(img, list_of_coords=coords, radius=radius,
-                                   parallel=parallel)
+        lo.local_orientation_field(img, list_of_coords=coords,
+                                   mode=mode, parallel=parallel)
         t.append(time.perf_counter() - t0)
     dt = min(t)
-    print("   %-46s %9.4f s  (%d voxels, parallel=%s, min de %d)"
-          % (label or radius, dt, coords.shape[0], parallel, repeat))
+    print("   %-46s %9.4f s  (%d voxels, parallel=%s, min of %d)"
+          % (label or mode, dt, coords.shape[0], parallel, repeat))
     return dt
 
 
-def bench_reference(img, radius="length", label=""):
+def bench_reference(img, mode="length", label=""):
     coords = np.array(np.where(img > 0), dtype=np.int64).T
     vectors = np.asarray(lo.directions_endpoints(2), dtype=np.float64)
     t0 = time.perf_counter()
-    ref_field(img, coords, vectors, rank=2, radius=radius)
+    ref_field(img, coords, vectors, rank=2, mode=mode)
     dt = time.perf_counter() - t0
-    print("   %-46s %9.4f s  (%d voxels, Python pur)"
-          % (label or ("reference " + radius), dt, coords.shape[0]))
+    print("   %-46s %9.4f s  (%d voxels, pure Python)"
+          % (label or ("reference " + mode), dt, coords.shape[0]))
     return dt
 
 
 def bench_walk_only(img, parallel=True):
-    """Temps de la seule marche (49 directions), sans tenseur ni eigh.
+    """Time of the march alone (49 directions), without tensor or eigh.
 
-    Sert a isoler le cout du ray-casting dans le bilan par etape.
+    Used to isolate the cost of the ray-casting in the per-step
+    breakdown.
 
-    Deux fonctions Python distinctes, et non un drapeau `parallel` passe a
-    njit() : la cle de cache de numba (caching._index_key) ne contient pas les
-    options de compilation, donc un seul code objet partage entre
-    parallel=True et parallel=False recharge depuis le disque la version deja
-    compilee par l'autre, et le chrono "seriel" mesurerait en realite le code
-    parallele.
+    Two distinct Python functions, not a flag passed to `njit()`:
+    the numba cache key (caching._index_key) does not contain the
+    compilation options, so a single object file shared between
+    parallel=True and parallel=False would reload from disk the
+    version already compiled by the other, and the "serial"
+    chrono would actually measure the parallel code.
     """
     coords = np.ascontiguousarray(
         np.array(np.where(img > 0), dtype=np.int64).T)
@@ -329,9 +401,8 @@ def bench_walk_only(img, parallel=True):
     limit = float(2 * max(img.shape))
     out = np.zeros(coords.shape[0])
 
-    # Les arguments sont passes explicitement : une fermeture numba capture
-    # les tableaux en constantes en lecture seule, on ne pourrait pas ecrire
-    # dedans.
+    # The arguments are passed explicitly: a numba closure captures
+    # the arrays as read-only constants, it could not write to them.
     def walk_kernel_parallel(img, vectors, coords, limit, out):
         for c in lo.prange(coords.shape[0]):
             hc = lo._half_chords_at(img, float(coords[c, 0]), float(coords[c, 1]),
@@ -354,22 +425,39 @@ def bench_walk_only(img, parallel=True):
     if not parallel:
         kernel = lo.njit(cache=True, parallel=False, nogil=True)(walk_kernel_serial)
 
-    kernel(img, vectors, coords, limit, out)  # compilation / chargement cache
+    kernel(img, vectors, coords, limit, out)  # compilation / cache load
     times = []
     for _ in range(3):
         t0 = time.perf_counter()
         kernel(img, vectors, coords, limit, out)
         times.append(time.perf_counter() - t0)
     dt = min(times)
-    print("   %-46s %9.4f s  (marche seule, parallel=%s, min de 3)"
+    print("   %-46s %9.4f s  (march alone, parallel=%s, min of 3)"
           % ("walk 49 directions", dt, parallel))
     return dt
 
 
+def bench_eigen(img, parallel=True, repeat=3, label=""):
+    """Time of `eigen_orientation_field`: the march, the tensor
+    and `eigh`, and nothing else."""
+    coords = np.array(np.where(img > 0), dtype=np.int64).T
+    t = []
+    for _ in range(repeat):
+        t0 = time.perf_counter()
+        lo.eigen_orientation_field(img, list_of_coords=coords,
+                                     parallel=parallel)
+        t.append(time.perf_counter() - t0)
+    dt = min(t)
+    print("   %-46s %9.4f s  (%d voxels, parallel=%s, min of %d)"
+          % (label or "eigen_orientation_field", dt,
+             coords.shape[0], parallel, repeat))
+    return dt
+
+
 def center_crop(vol, n):
-    """Sous-volume central n^3, pour que la comparaison a volume egal porte sur
-    un volume avec une densite d'objet representative (une coupe d'angle ne
-    contient que quelques voxels d'objet)."""
+    """Central sub-volume n^3, so that the comparison at equal
+    volume bears on a volume with a representative object density
+    (a corner cut contains only a few object voxels)."""
     s = vol.shape[0]
     a = (s - n) // 2
     return np.ascontiguousarray(vol[a:a + n, a:a + n, a:a + n])
@@ -377,7 +465,7 @@ def center_crop(vol, n):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--all", action="store_true", help="tout lancer")
+    ap.add_argument("--all", action="store_true", help="run everything")
     ap.add_argument("--vtk", default=None)
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--bench", action="store_true")
@@ -391,8 +479,7 @@ def main():
 
     print("volume :", vtk)
     full, dims = read_vtk_uint8(vtk)
-    print("shape  :", full.shape, " voxels > 0 :", int((full > 0).sum()),
-          " NCPU :", lo.NCPU)
+    print("shape  :", full.shape, " voxels > 0 :", int((full > 0).sum()))
 
     if args.check or args.all:
         cross_check(full, n_samples=120)
@@ -400,35 +487,39 @@ def main():
     if args.bench or args.all:
         for n in (32, 64):
             sub = center_crop(full, n)
-            print("\n--- sous-volume central %d^3 (%d voxels d'objet) ---"
+            print("\n--- central sub-volume %d^3 (%d object voxels) ---"
                   % (n, int((sub > 0).sum())))
-            tn = bench_field(sub, radius="length", parallel=True,
-                             label="numba radius=length parallel")
-            tr = bench_reference(sub, radius="length")
-            print("   %-46s %9.2fx" % ("RAPPORT numba / Python pur", tr / tn))
+            tn = bench_field(sub, mode="length", parallel=True,
+                             label="numba mode=length parallel")
+            tr = bench_reference(sub, mode="length")
+            print("   %-46s %9.2fx" % ("RATIO numba / pure Python", tr / tn))
             if n == 32:
                 tw = bench_walk_only(sub, parallel=True)
                 bench_walk_only(sub, parallel=False)
-                tns = bench_field(sub, radius="length", parallel=False,
-                                  label="numba radius=length SERIEL")
+                tns = bench_field(sub, mode="length", parallel=False,
+                                  label="numba mode=length SERIAL")
 
-        print("\n--- volume complet %s (%d voxels d'objet) ---"
+        print("\n--- full volume %s (%d object voxels) ---"
               % ("x".join(str(d) for d in dims), int((full > 0).sum())))
         res = {}
-        for mode in ("eigenval", "length", "average"):
-            res[mode] = bench_field(full, radius=mode, parallel=True,
-                                    label="numba radius=%s parallel" % mode)
-        res["serial"] = bench_field(full, radius="length", parallel=False,
-                                    label="numba radius=length SERIEL")
-        print("   %-46s %9.4f s" % ("marche seule (49 dirs), parallel",
-                                    bench_walk_only(full, parallel=True)))
-        print("   %-46s %9.4f s" % ("marche seule (49 dirs), SERIEL",
-                                    bench_walk_only(full, parallel=False)))
-        print("\n   BILAN PAR ETAPE (100^3, parallel) :")
-        print("      walk+tenseur+eigh seul (radius=eigenval) : %8.4f s" % res["eigenval"])
-        print("      + 1 marche le long d'un vecteur propre      : %8.4f s" % res["length"])
-        print("      + tri + rayon moyen (radius=average)       : %8.4f s" % res["average"])
-        print("      gain prange (length, parallel vs serial)    : %8.2fx"
+        res["eigen"] = bench_eigen(
+            full, parallel=True,
+            label="numba eigen_orientation_field parallel")
+        for mode in ("length", "average"):
+            res[mode] = bench_field(full, mode=mode, parallel=True,
+                                    label="numba mode=%s parallel" % mode)
+        res["serial"] = bench_field(full, mode="length", parallel=False,
+                                    label="numba mode=length SERIAL")
+        print("   %-46s %9.4f s" % ("march alone (49 dirs), parallel",
+                                     bench_walk_only(full, parallel=True)))
+        print("   %-46s %9.4f s" % ("march alone (49 dirs), SERIAL",
+                                     bench_walk_only(full, parallel=False)))
+        print("\n   PER-STEP BREAKDOWN (100^3, parallel) :")
+        print("      walk+tensor+eigh alone (eigen_orientation_field) :"
+              " %8.4f s" % res["eigen"])
+        print("      + 1 march along an eigenvector      : %8.4f s" % res["length"])
+        print("      + sort + mean radius (mode=average)       : %8.4f s" % res["average"])
+        print("      prange gain (length, parallel vs serial)    : %8.2fx"
               % (res["serial"] / res["length"]))
 
 

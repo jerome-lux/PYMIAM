@@ -1,15 +1,13 @@
 # -*- coding: utf-8 -*-
-"""Non-regression of the **smoothing determinism** bug.
+"""Non-regression of the **smoothing determinism**.
 
-The bug
--------
-In the ported ``_smoothing_impl`` (``pymiam/TODOconvert_from27_to_3/
-local_orientations.py``, lines 549-551 and 574-576), a **single** ``prange``
-both *reads* ``x[ci, cj, ck]`` from the 26-neighbourhood and *writes*
-``x[ci, cj, ck]`` back into the same array.  That is **Gauss-Seidel**: whether a
-neighbour sees the pre-update or the post-update value depends on the order in
-which the threads visit the voxels, which is not defined.  Consequences, both
-measured on the Python-2 goldens:
+The defect this file exists to prevent
+--------------------------------------
+A smoothing pass in which a **single** ``prange`` both *reads* ``x[ci, cj, ck]``
+from the neighbourhood and *writes* ``x[ci, cj, ck]`` back into the same array is
+**Gauss-Seidel**: whether a neighbour sees the pre-update or the post-update
+value depends on the order in which the threads visit the voxels, which is not
+defined.  Consequences, both measured on the goldens:
 
 * ``VEC-R2-...vtk`` and ``VEC-R2-SMOOTHED-...vtk`` differ byte for byte
   (sha256 ``22224cdf...`` vs ``45e3ba06...``) although the smoothing is only
@@ -17,15 +15,16 @@ measured on the Python-2 goldens:
   itself;
 * two runs of the *same* call with ``parallel=True`` give different fields.
 
-The fix is **Jacobi with a double buffer**: read a frozen snapshot, write a
+The contract is **Jacobi with a double buffer**: read a frozen snapshot, write a
 distinct buffer, so the result is order-independent *by construction*.
 
-Why this test must be red before the fix
------------------------------------------
+Why this test must be red on a Gauss-Seidel pass
+------------------------------------------------
 It asserts **exact** equality (``np.array_equal``, never ``allclose``).  A
 tolerance here would defeat the purpose: the property under test is bit-for-bit
-reproducibility, not closeness.  Before the fix, the run-to-run test fails with
-a non-zero number of differing voxels, which is the proof that the test bites.
+reproducibility, not closeness.  A Gauss-Seidel pass makes the run-to-run test
+fail with a non-zero number of differing voxels, which is the proof that the
+test bites.
 
 ``NUMBA_NUM_THREADS`` can only be set **before** numba is imported, so each
 thread count is exercised in its own **subprocess** with a modified ``env``.
@@ -81,7 +80,7 @@ def make_test_volume(seed=20261004):
     out[1:47, 1:47, 1:47] = vol
     obj = out > 0
     assert 3000 < int(obj.sum()) < 12000, (
-        "volume de test inattendue : %d voxels d'objet" % int(obj.sum()))
+        "unexpected test volume: %d object voxels" % int(obj.sum()))
     return out
 
 
@@ -94,9 +93,8 @@ def _run(lof, img, parallel, dtype=None):
     kwargs = {}
     if dtype is not None:
         kwargs["dtype"] = dtype
-    return np.stack(lof(img, rank=2, radius="length", n_dir=2, smooth=True,
-                        smoothsize=1, smooth_radius_mode="length",
-                        parallel=parallel, **kwargs))
+    return np.stack(lof(img, rank=2, mode="length", n_dir=2, smooth=True,
+                        smoothsize=1, parallel=parallel, **kwargs))
 
 
 def _accepts_dtype(lof):
@@ -125,11 +123,11 @@ def test_two_identical_parallel_runs_are_bit_identical(local_orientation_field,
 
     for name, lhs, rhs in zip(("x", "y", "z", "scalars"), a, b):
         assert np.array_equal(lhs, rhs, equal_nan=False), (
-            "deux appels identiques de local_orientation_field(smooth=True, "
-            "parallel=True) donnent des tableaux differents sur '%s' : "
-            "%d/%d voxels different, ecart max = %.6g. "
-            "Le lissage est du Gauss-Seidel : lecture et ecriture dans le meme "
-            "champ, donc l'ordre de parcours des threads change le resultat."
+            "two identical calls to local_orientation_field(smooth=True, "
+            "parallel=True) return different arrays for '%s': "
+            "%d/%d voxels differ, max gap = %.6g. "
+            "The smoothing is Gauss-Seidel: it reads and writes the same "
+            "field, so the thread traversal order changes the result."
             % (name, int((lhs != rhs).sum()), lhs.size,
                float(np.abs(lhs - rhs).max()) if lhs.size else 0.0))
 
@@ -157,19 +155,18 @@ def test_bit_identical_runs_hold_in_both_storage_precisions(
     if _accepts_dtype(lof):
         want = np.dtype(dtype)
     else:
-        # the parameter does not exist yet: fall back on whatever the port
+        # the parameter does not exist: fall back on whatever the module
         # returns, and say which precision was actually exercised
         want = _run(lof, volume, True).dtype
     if want != np.dtype(dtype):
-        pytest.skip("le port n'expose pas `dtype` : seul %s est testable"
-                    % want)
+        pytest.skip("`dtype` is not exposed: only %s is testable" % want)
 
     a = _run(lof, volume, True, dtype=want)
     b = _run(lof, volume, False, dtype=want)
     for name, lhs, rhs in zip(("x", "y", "z", "scalars"), a, b):
         assert lhs.dtype == want, name
         assert np.array_equal(lhs, rhs, equal_nan=False), (
-            "%s en %s : parallel=True et parallel=False different sur %d voxels"
+            "%s in %s: parallel=True and parallel=False differ on %d voxels"
             % (name, np.dtype(dtype).name, int((lhs != rhs).sum())))
 
 
@@ -182,9 +179,9 @@ def test_parallel_true_and_false_are_bit_identical(local_orientation_field,
                                                    volume):
     """The contract of ``docs/API.md`` §2 (``parallel`` is bit-for-bit neutral).
 
-    Both branches call the same ``_smoothing_impl``, but they traverse the
-    voxels in different orders, so this is a genuine test of order dependence
-    and not a tautology.
+    Both branches run the same kernels, but they traverse the voxels in
+    different orders, so this is a genuine test of order dependence and not a
+    tautology.
     """
     lof = local_orientation_field
     par = _run(lof, volume, True)
@@ -192,8 +189,8 @@ def test_parallel_true_and_false_are_bit_identical(local_orientation_field,
 
     for name, lhs, rhs in zip(("x", "y", "z", "scalars"), par, ser):
         assert np.array_equal(lhs, rhs, equal_nan=False), (
-            "parallel=True et parallel=False different sur '%s' : "
-            "%d/%d voxels, ecart max = %.6g"
+            "parallel=True and parallel=False differ on '%s': "
+            "%d/%d voxels, max gap = %.6g"
             % (name, int((lhs != rhs).sum()), lhs.size,
                float(np.abs(lhs - rhs).max()) if lhs.size else 0.0))
 
@@ -229,9 +226,8 @@ _SUBPROCESS_TEMPLATE = textwrap.dedent(
                         & (np.abs(g[2]-21) < 18)] = 1
     vol[1:47, 1:47, 1:47] = v
 
-    out = np.stack(lof(vol, rank=2, radius="length", n_dir=2, smooth=True,
-                       smoothsize=1, smooth_radius_mode="length",
-                       parallel=True))
+    out = np.stack(lof(vol, rank=2, mode="length", n_dir=2, smooth=True,
+                       smoothsize=1, parallel=True))
 
     import numba
     payload = {{
@@ -261,10 +257,10 @@ def _run_in_subprocess(nthreads, tmp_path):
                           capture_output=True, cwd=REPO)
     if proc.returncode != 0:
         if proc.returncode == 3:
-            pytest.skip("le port n'est pas importable dans le sous-processus : "
-                        "%s" % proc.stderr.decode("utf-8", "replace").strip())
+            pytest.skip("the module is not importable in the subprocess: %s"
+                        % proc.stderr.decode("utf-8", "replace").strip())
         raise AssertionError(
-            "le sous-processus NUMBA_NUM_THREADS=%d a echoue (code %d)\n"
+            "the NUMBA_NUM_THREADS=%d subprocess failed (code %d)\n"
             "--- stdout ---\n%s\n--- stderr ---\n%s"
             % (nthreads, proc.returncode,
                proc.stdout.decode("utf-8", "replace")[-4000:],
@@ -284,8 +280,8 @@ def test_smoothing_is_independent_of_the_numba_thread_count(nthreads, tmp_path):
     payload = _run_in_subprocess(nthreads, tmp_path)
     assert payload["nthreads_env"] == str(nthreads)
     assert payload["numba_num_threads"] == nthreads, (
-        "NUMBA_NUM_THREADS=%d n'a pas ete pris en compte (numba en voit %d) : "
-        "le test ne prouve alors rien, il faut un sous-processus par valeur"
+        "NUMBA_NUM_THREADS=%d was not taken into account (numba sees %d): "
+        "the test then proves nothing, it needs one subprocess per value"
         % (nthreads, payload["numba_num_threads"]))
     assert len(payload["arrays"]) == 4
 
@@ -307,10 +303,10 @@ def test_all_thread_counts_agree_bit_for_bit(tmp_path):
             b = np.frombuffer(got, dtype=np.float64)
             nd = int((a != b).sum())
             pytest.fail(
-                "le lissage depend du nombre de threads : '%s' differe entre "
-                "NUMBA_NUM_THREADS=%d et %d sur %d/%d voxels, ecart max = %.6g. "
-                "C'est la signature exacte du Gauss-Seidel en place "
-                "(_smoothing_impl lit et ecrit x dans le meme tableau)."
+                "the smoothing depends on the thread count: '%s' differs between "
+                "NUMBA_NUM_THREADS=%d and %d on %d/%d voxels, max gap = %.6g. "
+                "That is the exact signature of an in-place Gauss-Seidel pass "
+                "(the pass reads and writes x in the same array)."
                 % (name, ref_n, n, nd, a.size,
                    float(np.abs(a - b).max()) if a.size else 0.0))
         seen[n] = True
@@ -331,12 +327,12 @@ def test_the_unsmoothed_field_is_order_independent(local_orientation_field,
     pass but the first pass.
     """
     lof = local_orientation_field
-    a = np.stack(lof(volume, rank=2, radius="length", n_dir=2, smooth=False,
+    a = np.stack(lof(volume, rank=2, mode="length", n_dir=2, smooth=False,
                      parallel=True))
-    b = np.stack(lof(volume, rank=2, radius="length", n_dir=2, smooth=False,
+    b = np.stack(lof(volume, rank=2, mode="length", n_dir=2, smooth=False,
                      parallel=False))
     for name, lhs, rhs in zip(("x", "y", "z", "scalars"), a, b):
         assert np.array_equal(lhs, rhs, equal_nan=False), (
-            "la PREMIERE passe depend deja de l'ordre ('%s', %d voxels) : "
-            "le defaut n'est plus confine au lissage"
+            "the FIRST pass already depends on the order ('%s', %d voxels): "
+            "the defect is no longer confined to the smoothing"
             % (name, int((lhs != rhs).sum())))

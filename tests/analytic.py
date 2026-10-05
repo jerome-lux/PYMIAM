@@ -2,19 +2,19 @@
 """Synthetic volumes whose answer is known exactly.
 
 Nothing here depends on the goldens: these fixtures validate the *physics* of
-the algorithm, and they keep doing so independently of the Python-2 archive.
+the algorithm on volumes whose exact answer is known by construction.
 
 Every generator returns a **binary ``uint8``** volume (background ``0``, object
 ``1``) already surrounded by ``pad`` background voxels, because:
 
-* the reference driver did ``image[1:-1,1:-1,1:-1] = input_image`` on a
+* the golden run did ``image[1:-1,1:-1,1:-1] = input_image`` on a
   zero volume, so ``limit = 2 * max(img.shape)`` depends on that padding;
-* the ray marching reads the image without bounds checks in the original C++,
-  so an object that touches the array edge reads uninitialised memory.
+* a read outside the image is only defined as background because every fixture
+  leaves a background frame, so an object touching the array edge never relies
+  on uninitialised memory.
 
-Measured behaviour of the three fixtures (port ``local_orientation_field``,
-``n_dir=2``, ``rank=2``, 33^3 volumes padded to 35^3) -- see
-``test_analytic.py`` for the assertions that encode these numbers:
+Measured behaviour of the three fixtures (``local_orientation_field``,
+``n_dir=2``, ``rank=2``, 33^3 volumes padded to 35^3):
 
 ==========================  =====================  =====================
 fixture                     object voxels          key measurement

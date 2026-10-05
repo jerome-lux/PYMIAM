@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 #
-#       sans titre.py
+#       untitled.py
 #
 #       Copyright 2011 jlux <jlux@tohubohus>
 #
@@ -119,7 +119,7 @@ def anisotropic_diffusion(img,dt=0.0625,it=10,conductance=2,mode="gradient"):
 
 
 def normalize(array):
-    """normalise les valeurs d'une image de réels entre 0 et 1"""
+    """normalize the values of a real image between 0 and 1"""
     array=(array-np.min(array))/(np.max(array)-np.min(array))
     return array
 
@@ -130,7 +130,7 @@ def normalize(array):
 
     #invert=np.where(im,0,1)
     #label,nCC=nd.measurements.label(invert,structure=se)
-    # #On ne garde que la première en volume les autres CC sont supprimées
+    # #Only the largest in volume is kept, the other CCs are removed
     #if nCC>1:
         #volumes=nd.measurements.sum(invert,labels=label,index=range(1,nCC+1))
         #return np.where(label==np.nonzero(volumes==max(volumes))[0]+1,0,1).astype(np.uint8)
@@ -162,7 +162,8 @@ def contrast(image,se=None):
 
 def area_opening(im,n=1,connectivity='chessboard'):
 
-    """ suppression des parties connectées de l'image contenant moins de n voxels"""
+    """remove the connected parts of the image containing
+    fewer than n voxels"""
     if connectivity=="chessboard":
             se=nd.generate_binary_structure(im.ndim,im.ndim)
     elif connectivity=="taxicab":
@@ -178,7 +179,8 @@ def area_opening(im,n=1,connectivity='chessboard'):
 
 def fill_holes(im,connectivity='chessboard'):
 
-    # Suppression des parties solides isolées (valeur=1) ne touchant pas les bords
+    # Remove isolated solid parts (value=1) not touching
+    # the borders
 
     if connectivity=="chessboard":
             se=nd.generate_binary_structure(im.ndim,im.ndim)
@@ -202,18 +204,20 @@ def fill_holes(im,connectivity='chessboard'):
 
 def fill_noisy_holes(im,size=1,d=3):
 
-    #Dilatation pour fermer les trous connectés au fond
+    # Dilation to close the holes connected to the background
     dil=nd.morphology.binary_dilation(im,iterations=size,structure=nd.generate_binary_structure(3, d),border_value=0)
-    #Identification des CC connectées aux bords
+    # Identification of the connected components connected to
+    # the borders
     invert=np.where(dil,0,1)
     label,nCC=nd.measurements.label(invert)
-    #On ne garde que la première en volume les autres CC sont supprimées
+    # Only the largest in volume is kept, the other CCs are
+    # removed
     if nCC>1:
         volumes=nd.measurements.sum(invert,labels=label,index=range(1,nCC+1))
         i=np.where(label==np.nonzero(volumes==max(volumes))[0]+1,0,1)
 
     final=nd.morphology.binary_erosion(i,iterations=size,structure=nd.generate_binary_structure(3, d),border_value=1)
-    #Ouverture pour virer le bruit
+    # Opening to remove the noise
     #final=nd.morphology.binary_opening(closed,structure=nd.iterate_structure(nd.generate_binary_structure(3, 3),1))
 
     return final.astype(np.uint8)

@@ -1,109 +1,134 @@
-# Handoff — migration py2 → py3 PYMIAM
+# Handoff — PYMIAM py2 -> py3 migration + new orientation API
 
-État au 2026-10-04 22:37. Branche `dev`, commit `cefd3eb` (premier commit du
-dépôt). `master` pointe sur le même commit et sert de référence gelée. Arbre
-de travail propre. **Aucun remote configuré.**
+State as of 2026-10-05. Branch `dev`, HEAD `2fc33b3`, **no remote
+configured**. Everything below is in the working tree, **uncommitted**
+(20 modified files + untracked `.kilo/agents/`).
 
-Ce fichier est une note de reprise, pas un contrat. Le contrat d'API et les
-mesures font foi dans `docs/API.md` ; ici on ne fait que dire par où reprendre.
+This file is a resume note, not a contract. The API contract and the
+measurements are authoritative in `docs/API.md`; this only says where
+to pick up.
 
-## 1. Le seul obstacle immédiat : la suite de tests est rouge
+## 0. Environment of this machine (Linux, not the Windows machine)
 
-`pytest -q` → **12 failed, 66 passed, 4 xfailed, 13 errors**.
+- **Python to use: the miniforge `vtk` env** —
+  `/home/jlux/miniforge3/envs/vtk/bin/python` (Python 3.12.9, vtk
+  9.3.1, numpy 2.1.3, numba 0.61.0). `pytest` (9.1.1) was installed
+  there by pip on 2026-10-05: no conda env had it, and
+  `/usr/bin/pytest` (system Python 3.14) has neither numba nor vtk —
+  never use it.
+- Test command:
+  `cd /home/jlux/Nextcloud/Codes/python3/PYMIAM && /home/jlux/miniforge3/envs/vtk/bin/python -m pytest -q tests/`
+- The py2 archive `C:\Users\jerom\Nextcloud\Codes\python27\` **does
+  not exist on this machine**. The local copy
+  `pymiam/TODOconvert_from27_to_3/` is partial (`misc.py`,
+  `orientations.py`, `PythonFCSTGridGenerator.py` only — no
+  `local_orientations.py`) and is left untouched as a historical
+  reference. The executable oracle here is `tests/data/*.vtk` +
+  `tests/data/SHA256SUMS.txt` (§4).
+- **Nextcloud trap**: Windows->Linux sync sometimes restores CRLF
+  line endings. Symptom: `git status` shows `M` but `git diff` is
+  empty (content identical to HEAD). Fix: `sed -i 's/\r$//' <files>`
+  then `git add` to refresh the index.
 
-**Une seule cause racine**, déjà établie et documentée dans `docs/API.md` §10.2 :
-la suite passe encore `smooth_radius_mode=…` à `local_orientation_field`, paramètre
-**volontairement supprimé**. `pymiam/local_orientations.py:997-998` lève une
-`TypeError` qui nomme le paramètre et reproduit la table de correspondance.
+## 1. Done (all uncommitted)
 
-Ce n'est **pas** une dérive numérique du port. C'est un décalage d'API : le
-nouveau contrat est écrit, le code le respecte, les tests ne l'ont pas encore
-suivi. Avant ce chantier la suite était **90 passed, 1 skipped, 4 xfailed**.
+- `pymiam/local_orientations.py` fully rewritten to the new API:
+  `rank` (0/1/2, default 2) selects the eigenvector axis; `mode`
+  (`"length"`/`"average"`, default `"length"`) replaces the removed
+  `radius`/`smooth_radius_mode` parameter; new unsmoothed
+  `anisotropy_field()` and `eigen_orientation_field()`; comments in
+  English; numba kernels (`prange`, `cache=True`); CLI gained
+  `--mode` (`choices=["average","length"]`), `--smoothmode` removed;
+  the sidecar parameter block uses the `"mode"` key. Exact
+  signatures:
+  - `local_orientation_field(img, list_of_coords=None, rank=2, mode='length', n_dir=2, smooth=False, smoothsize=1, parallel=True, smooth_iter=1, dtype=np.float32, **kwargs)`
+  - `anisotropy_field(img, list_of_coords=None, n_dir=2, parallel=True, dtype=np.float32, **kwargs)`
+  - `eigen_orientation_field(img, list_of_coords=None, n_dir=2, parallel=True, dtype=np.float32, **kwargs)`
+  - `compute_half_chords(coords, img, vectors, limit=0.0)`
+- `pymiam/io.py` (1669 lines), `__init__.py`, `filters.py`,
+  `misc.py`, `vizu.py`, `analysis.py` translated to English
+  (`utils.py` already was); `from __future__ import division`
+  removed from `io.py`; `import pymiam` and `import pymiam.io`
+  verified. All `pymiam/*.py` sources are ASCII-clean.
+- `tests/**` translated and updated to the new API by the
+  `qualite-tests` agent (10 files, +584/-529): the dead
+  `pymiam.TODOconvert_from27_to_3.local_orientations` entry was
+  removed from `CANDIDATE_MODULE_PATHS`; the xfail parametrization
+  was rewritten to `(0,"length"),(0,"average"),(1,"length"),(1,"average")`
+  so the 4 xfails stay strict.
+- `docs/API.md` rewritten in English for the new API;
+  `docs/check_sidecar.py` and `docs/bench_local_orientations.py`
+  rewritten and both verified (§3).
 
-### Correctif, dicté par `docs/API.md` §4.7
+## 2. Test suite: GREEN
 
-| ancien `smooth_radius_mode` | nouveau |
-|---|---|
-| `"length"` | `radius="length"` (bit à bit identique, mesuré) |
-| `"radius"` | `radius="average"` (bit à bit identique, mesuré) |
-| `"no"` | `radius="eigenval"` **ou** `"anisotropy"` (les deux bit à bit identiques, mesuré) |
-| `"maxlength"` / `"minlength"` | aucun équivalent → `ValueError` (longueur de segment, pas un axe) |
+`/home/jlux/miniforge3/envs/vtk/bin/python -m pytest -q tests/` ->
+**90 passed, 1 skipped, 4 xfailed** (23-38 s depending on numba
+cache warmth and machine load; measured 38.01 s cold, 23.41 s warm).
 
-### Sites à mettre à jour (relevé exact, 2026-10-04)
+The 1 skip is a *measurement*, not an assertion
+(`tests/test_regression_golden.py:917`): the median gap |Δ|=0.4092
+(p99 0.8504) between two identical runs was measured as normal, so a
+strict comparison there would be meaningless.
 
-| fichier | ligne | ancien appel |
-|---|---|---|
-| `tests/test_regression_golden.py` | 223 (helper `_port_field`) | `smooth_radius_mode="no"` |
-| `tests/test_regression_golden.py` | 797 | `smooth_radius_mode=PY2_SMOOTH_RADIUS_MODE` |
-| `tests/test_regression_golden.py` | 996 | `smooth_radius_mode="length"` |
-| `tests/test_smoothing_determinism.py` | 98 et 233 | `smooth_radius_mode="length"` |
-| `tests/test_harness_mechanics.py` | 76 et 79 | `smooth_radius_mode="no"` (dont une assertion) |
-| `tests/reference_impl.py` | 438 et 513 | recette de rejeu py2, à adapter |
-| `docs/check_sidecar.py` | 91 et 244 | script de contrôle, à adapter |
+## 3. Verification results (measured 2026-10-05)
 
-Rien n'est à réécrire : uniquement à mettre à jour. Les 13 `ERROR` de
-`test_regression_golden.py` ne sont pas 13 bugs, ce sont 13 tests qui dépendent
-du même helper.
+- **A/B vs the git-HEAD module** (rank=2, n_dir=3, smooth=False,
+  parallel=True, padded golden): bit-identical, max|d| = 0.0.
+- **Golden non-regression** (unsmoothed rank-2 vs `tests/data`):
+  vectors mean|cos| = **0.999487** (suite floor 0.99); scalar mean =
+  **19.3647** (documented 19.3648).
+- `docs/check_sidecar.py`: **ALL CHECKS PASSED** — writes and reads
+  the `pymiam.run/1` sidecar, replays the field from it, and checks
+  every CLI error message (`--ndim`, `--rank`, `--box` ordering,
+  output extension, forbidden output characters, input extension,
+  missing input, `--mode` invalid choice).
+- `docs/bench_local_orientations.py --check`: cross-check of
+  rank∈{0,1,2} × mode∈{length,average} plus `eigen_orientation_field`
+  and `anisotropy_field` against the pure-Python reference —
+  |1-|cos||max = 1.192e-07, |ds|max = 0 (all 6 combos), eigenvalue
+  relative error = 5.428e-08, anisotropy |ds|max = 2.967e-08.
 
-### Deux pièges à ne pas rater
+## 4. Golden comparison rule (else false positives are guaranteed)
 
-1. **`"no"` a deux remplacements équivalents.** Prendre `radius="eigenval"`,
-   sauf si le test assert sur un rapport d'anisotropie. L'ancien `"no"`
-   voulait dire « garder le scalaire de la passe précédente », famille tenseur
-   (§4.7) ; les deux modes tenseur sont mesurés identiques.
-2. **Pour les goldens lissés, c'est `"radius"` → `radius="average"`, pas
-   `"length"`.** Le commentaire de `tests/test_regression_golden.py:784` et la
-   constante `PY2_SMOOTH_RADIUS_MODE` (l. 120) le disent : le mode se trompe
-   d'un facteur 5.4 sur la moyenne.
+`np.linalg.eig`/`eigh` does not fix eigenvector signs: a perfectly
+faithful port can produce an oppositely-signed `VEC-R2`. **Never
+compare x/y/z component by component.** Compare eigenvalues, the
+**absolute-value** correlation of the vectors, and `scalars`.
 
-## 2. Ce qui est acquis et ne pas casser
+## 5. Cross-check gotcha
 
-- Backend de performance **tranché et implémenté : numba** (`prange`,
-  `cache=True`). Gain mesuré **8,71×** sur 100³, `n_dir=2`, 20 threads
-  (`0.0886 s` / `0.7716 s`) — `docs/API.md` §10.1. Le multiprocessing +
-  tableau partagé `ctypes` cassé sous Windows a disparu.
-- Déterminisme du lissage vérifié : **96 tableaux comparés**, 0 divergence,
-  y compris `parallel=True` vs `False` et `NUMBA_NUM_THREADS` ∈ {1, 2, 3, 20}.
-- `eigh` a remplacé `np.linalg.eig` : plus correct (pas de troncature silencieuse
-  de vecteurs complexes) **et** plus rapide.
-- `import pymiam` fonctionne sans dépendance optionnelle : `numba` dans
-  `extras_require['kernels']`, `cupy`/`vtk`/`mayavi` importés paresseusement.
-- Oracle de non-régression en place : `tests/data/*.vtk`, ~31 Mo versionnés en
-  clair, **seule copie de la vérité numérique** issue du vrai weave sur une
-  image 100³. `tests/data/SHA256SUMS.txt` pour l'intégrité.
+Any cross-check script must pass `limit=2*max(img.shape)` to
+`compute_half_chords`: the kernel uses `limit_hc = 2*max(img.shape)`,
+while the default `limit=0.0` resolves to `max(img.shape)` and
+changes the march step size.
 
-## 3. Règle de comparaison au golden (sinon faux positifs garantis)
+## 6. Ownership / guardrails
 
-`np.linalg.eig`/`eigh` ne fixe pas le signe des vecteurs propres : un port
-parfaitement fidèle produit un `VEC-R2` de signe opposé. **Ne jamais comparer
-`x`/`y`/`z` composant par composant.** Comparer valeurs propres, corrélation
-**en valeur absolue** des vecteurs, et `scalars`.
+- `pymiam/**` is the `developpeur` agent's write zone (that agent is
+  only callable manually by the user); `tests/**` is
+  `qualite-tests`'; docs and root-level files are unassigned. Never
+  let two agents write the same file.
+- The py2 archive is untouchable (read-only oracle on the Windows
+  machine; absent here). The executable oracle here is
+  `tests/data/*.vtk` + `tests/data/SHA256SUMS.txt`.
+- No commit without having read `git status`, `git diff`,
+  `git log --oneline -10`.
 
-## 4. Suite du chantier, par ordre
+## 7. Open backlog (optional, nothing blocking)
 
-1. **Débloquer la suite** (§1 ci-dessus). C'est le bloqueur n°1.
-2. `pymiam/TODOconvert_from27_to_3/` : 4 fichiers ne parsent pas sous py3 —
-   `local_orientations.py:539`, `orientations.py:479`,
-   `PythonFCSTGridGenerator.py:18` (print statement), `misc.py:29` (`def _`
-   orphelin, doublon de `pymiam/misc.py`).
-3. Backlog modules : `analysis.py` (`np.product` supprimé par numpy 2, l. 181),
-   `filters.py`, `PythonFCSTGridGenerator.py`.
-4. Variantes py2 non encore portées (`C:\Users\jerom\Nextcloud\Codes\python27\local-directions\`) :
-   `anisotropy_map.py`, `directions_tensor_map.py`, `directional_analysis.py`,
-   `directions_map-mp*.py`, `locdir-field.py`, `3D-dirmap-view.py`. Piste de
-   gain ×2 : `directions_endpoints_alt(n)` dans `test.py` de l'archive py2 donne
-   un jeu de directions **pleinement symétrique**, absent de la version
-   actuelle, qui traite `+v` et `-v` séparément alors que l'antisymétrie est
-   déjà exploitée pour le tenseur.
-
-## 5. Garde-fous
-
-- **L'archive py2 est intouchable** :
-  `C:\Users\jerom\Nextcloud\Codes\python27\` en lecture seule. C'est l'oracle.
-  `directional_analysis_shared_array_1.0.py` y est identique octet pour octet à
-  `pymiam/TODOconvert_from27_to_3/local_orientations.py` (SHA256
-  `91D71566627758C506F1084D2746E3B7C6F8905EEFBC71F6E745062201CC5353`) : c'est
-  la version de référence.
-- `pymiam/**` est la zone d'écriture du sous-agent `developpeur`,
-  `tests/**` celle de `qualite-tests`. Ne pas les faire écrire le même fichier.
-- Aucun commit sans avoir lu `git status`, `git diff`, `git log --oneline -10`.
+- `pymiam/analysis.py` uses `np.product` (removed in numpy 2) around
+  line 181; `pymiam/filters.py` and
+  `pymiam/TODOconvert_from27_to_3/PythonFCSTGridGenerator.py` are
+  still on the py2-era backlog. In the archive, `orientations.py:479`
+  and `PythonFCSTGridGenerator.py:18` (print statement) do not parse
+  under py3; `misc.py:29` has an orphan `def _` duplicating
+  `pymiam/misc.py`.
+- py2 variants not yet ported (absent from this machine):
+  `anisotropy_map.py`, `directions_tensor_map.py`,
+  `directional_analysis.py`, `directions_map-mp*.py`,
+  `locdir-field.py`, `3D-dirmap-view.py`. Possible x2 gain:
+  `directions_endpoints_alt(n)` in the py2 archive's `test.py` yields
+  a fully symmetric direction set; the current version treats `+v`
+  and `-v` separately although antisymmetry is already exploited for
+  the tensor.

@@ -3,7 +3,7 @@
 
 Why this module exists
 ----------------------
-The reference outputs of the Python-2 version of PYMIAM were written by
+The five reference files were written by
 ``pymtools.io.numpy_to_vtk`` / ``numpy_vector_field_to_vtk``, which did::
 
     s = data.transpose().copy().ravel()          # <- Fortran order of `data`
@@ -455,7 +455,7 @@ def _parse_header(raw, path, size):
         if c + h.nbytes_expected > len(raw):
             errors.append(
                 "offset %d + %d payload bytes exceeds the %d bytes of the file "
-                "(payload tronque)" % (c, h.nbytes_expected, len(raw))
+                "(payload truncated)" % (c, h.nbytes_expected, len(raw))
             )
             continue
         rest = raw[c + h.nbytes_expected :]
@@ -647,7 +647,7 @@ def write_legacy_vtk(
 ):
     """Write ``data`` as a legacy binary ``STRUCTURED_POINTS`` file.
 
-    The payload is written in **Fortran order**, exactly like
+    The payload is written in **Fortran order**, which is what
     ``pymtools.io.numpy_to_vtk`` did, so ``read_vtk(write_legacy_vtk(a)) == a``
     and, for the goldens, the file comes out byte for byte identical.
 

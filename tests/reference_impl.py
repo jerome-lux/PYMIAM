@@ -1,64 +1,58 @@
 # -*- coding: utf-8 -*-
 """A deterministic, dependency-free reference implementation of
-``local_orientation_field``.
+``local_orientation_field``, ``anisotropy_field`` and ``eigen_orientation_field``.
 
 Why a *second* implementation?
 ------------------------------
-The point of this module is to be an **oracle that exists before the port**.
-``pymiam``'s ``local_orientations.py`` is still Python-2-only (it does not even
-parse under Python 3: ``print`` statements), so there is currently nothing to
-run.  This module re-implements the algorithm in pure NumPy, following the
-original *C++ (weave) inner loops* literally, and it is validated against the
-five Python-2 goldens in ``tests/data`` by ``test_reference_impl.py``.
+The goldens in ``tests/data`` are the only numerical truth that exists, and the
+code that produced them cannot be re-run.  This module re-implements the
+algorithm in pure NumPy so that a small analytic volume can be computed by a
+completely independent code path.
 
 It therefore serves three purposes:
 
 1. it proves the goldens are readable and the ordering assumptions are right;
-2. it gives the port a second opinion on small analytic volumes, so a
-   discrepancy points at the port, not at the oracle;
-3. it is the only thing that can actually be *executed* while the suite must
-   stay green.
+2. it gives the production module a second opinion on small analytic volumes,
+   so a discrepancy points at the production module, not at the oracle;
+3. it runs with numpy alone -- no numba, no compiler.
 
-Fidelity notes (the non-obvious parts)
---------------------------------------
-The original was three nested loops in C++ inside ``scipy.weave.inline``.
-Everything below is faithful to it, **including its quirks**:
+Numerical fidelity notes (the non-obvious parts)
+-----------------------------------------------
+The arithmetic below reproduces the one that produced the goldens, **including
+its quirks**:
 
-* ``p``, ``temp``, ``d`` and ``stepsize`` are ``std::valarray<float>``: the
-  whole ray march runs in **float32**, with ``p`` accumulated step by step in
-  float32.  Marching in float64 changes the ``int(p[i])`` voxel lookup, so this
-  is not cosmetic.
-* ``int(p[i])`` truncates towards zero and the lookup is *unchecked* in C++.
-  We clip to the array bounds; the reference driver leaves one background
-  voxel around the object, so this never changes a value.
-* ``std::valarray<int> dist(2)`` in ``compute_half_chords``: the two half-chord
-  distances are **truncated to integers**, so the half-chords are quantised to
-  half-integers.  That quantisation is a big part of why the field is
-  reproducible at all.
-* ``compute_segment_length`` declares ``dist`` as **float32** instead, so that
-  one is *not* truncated.  Two different quantisations in the same file.
-* ``nstep = round(std::abs(d).max())`` uses C's ``round`` (half away from
-  zero) followed by an implicit conversion to ``int``.
-* the ``bc`` / boundary flag is dead code (all of its uses are commented out),
-  so it is not reproduced; it cannot change the result.
+* ``p``, ``temp``, ``d`` and ``stepsize`` are single precision: the whole ray
+  march runs in **float32**, with ``p`` accumulated step by step in float32.
+  Marching in float64 changes the ``int(p[i])`` voxel lookup, so this is not
+  cosmetic.
+* ``int(p[i])`` truncates towards zero.  The lookup is clipped to the array
+  bounds; the goldens were produced with one background voxel around the
+  object, so the clipping never changes a value.
+* the two half-chord distances are **truncated to integers**, so the half-chords
+  are quantised to half-integers.  That quantisation is a big part of why the
+  field is reproducible at all.
+* :func:`segment_length` does *not* truncate (its buffer is a single-precision
+  float).  Two different quantisations in the same file.
+* the step count ``nstep`` rounds the largest scaled direction component to the
+  nearest integer, halves away from zero.
+* a read outside the image counts as background, so a truncated half-chord never
+  reads uninitialised memory.
 * ``half_chords[len(vectors):] = -half_chords[:len(vectors)]``: the tensor is
   built over ``{+v, -v}``, which makes it invariant to the sign of the
   eigenvectors.
 
-The two Python-2 *implementations* of the smoothing step are **not**
-equivalent; both are provided (see ``smooth_mode``):
+The two smoothing neighbourhoods are **not** equivalent; both are available
+through ``smooth_mode``:
 
 ``'weighted'``
-    ``python27/local-directions/directional_analysis.py`` -- the script that
-    actually produced the goldens.  The neighbourhood vectors are multiplied by
-    the scalar field before averaging, and the result is written **out of
-    place**, which makes it deterministic.
+    the neighbourhood vectors are multiplied by the scalar field before
+    averaging.  This is the variant that produced the goldens.
 
 ``'unweighted'``
-    ``pymiam/TODOconvert_from27_to_3/local_orientations.py``.  Plain average of
-    the 26-neighbourhood, written back **in place**, hence visit-order
-    dependent and therefore not reproducible under ``multiprocessing``.  We
-    apply it out of place here, which is the deterministic reading of it.
+    plain average of the 26-neighbourhood.
+
+Both are applied **out of place** here: an in-place pass is visit-order
+dependent and therefore not reproducible.
 """
 
 from __future__ import division
@@ -72,6 +66,8 @@ __all__ = [
     "half_chords_at",
     "segment_length",
     "local_orientation_field",
+    "anisotropy_field",
+    "eigen_orientation_field",
     "pad_image",
     "py2_round",
     "NUMBER_OF_DIRECTIONS_FORMULA",
@@ -92,20 +88,19 @@ NUMBER_OF_DIRECTIONS_FORMULA = number_of_directions
 
 
 def angle_projection(i, n):
-    """Faithful copy of the original ``angle_projection``."""
+    """Angular projection of the index i onto [-1, 1] for a cut into 2n+1 points."""
     if i >= n:
         return np.tan((i - n) * np.pi / float(4 * n))
     return -np.tan((n - i) * np.pi / float(4 * n))
 
 
 def py2_round(value, ndigits=0):
-    """``round()`` with Python-2 / C semantics (half away from zero).
+    """``round()`` with C semantics: halves away from zero.
 
-    Python 3's :func:`round` rounds halves to even, which is a genuine
-    behavioural difference.  ``test_py2_to_py3.py`` proves that
-    ``directions_endpoints`` never actually lands on a half for the ``n``
-    values that matter, so this helper exists only to make that assumption
-    testable instead of implicit.
+    :func:`round` rounds halves to even, which is a genuinely different
+    function.  The direction discretisation rounds to 2 decimals, so the two can
+    only disagree on an exact ``*.005``; this helper exists to make that
+    assumption testable instead of implicit.
     """
     factor = 10.0 ** ndigits
     scaled = float(value) * factor
@@ -152,8 +147,7 @@ def orientation_tensor(data):
     """``(1/N) sum_i v_i (x) v_i`` and its sorted eigen decomposition.
 
     Returns ``(eigenvalues_increasing, eigenvectors)`` with shape ``(3,)`` and
-    ``(3, 3)``, exactly like the original: column ``k`` of ``eigenvectors``
-    belongs to ``eigenvalues[k]``.
+    ``(3, 3)``: column ``k`` of ``eigenvectors`` belongs to ``eigenvalues[k]``.
     """
     data = np.asarray(data, dtype=np.float64)
     i11 = (data[:, 0] ** 2).sum()
@@ -202,12 +196,12 @@ def _march(img, origins, rays, limit, truncate=True):
     rays    : (M, 3) float array, one direction per origin, marched in its own
               direction.  To obtain both halves of a set of directions, pass the
               ``+v / -v`` pairs directly.
-    limit   : ``2 * max(img.shape)``, as in the original.
+    limit   : ``2 * max(img.shape)``, as the kernel uses.
     truncate : bool
-        ``True`` reproduces ``compute_half_chords``, whose ``dist`` buffer is
-        ``std::valarray<int>`` and therefore truncates.  ``False`` reproduces
-        ``compute_segment_length``, whose buffer is float32.  The two differ,
-        and getting it wrong is worth a whole voxel of half-chord.
+        ``True`` reproduces ``compute_half_chords``, whose ``dist`` buffer is an
+        integer one and therefore truncates.  ``False`` reproduces
+        ``compute_segment_length``, whose buffer is single precision.  The two
+        differ, and getting it wrong is worth a whole voxel of half-chord.
 
     Returns
     -------
@@ -325,7 +319,7 @@ def segment_length(img, vector, coords, limit=0.0):
 
 
 def pad_image(img, pad=1):
-    """Zero-pad by ``pad`` voxels on every side, as the reference driver did."""
+    """Zero-pad by ``pad`` voxels on every side, as the golden run did."""
     if pad <= 0:
         return np.ascontiguousarray(img)
     out = np.zeros(tuple(int(s) + 2 * pad for s in img.shape), dtype=img.dtype)
@@ -334,7 +328,7 @@ def pad_image(img, pad=1):
 
 
 def altendorf_radius(half_pos, vectors, direction, avg=1):
-    """The 'average radius' of Altendorf et al., verbatim from the original.
+    """The Altendorf et al. mean radius.
 
     ``half_pos`` are the half-chords of the ``+v`` rays only (``R x 3``),
     ``vectors`` the unit directions (``R x 3``), ``direction`` the principal
@@ -347,9 +341,10 @@ def altendorf_radius(half_pos, vectors, direction, avg=1):
         avg = len(r) // 4
     midpoint = len(r) // 2
     dist = float(r[midpoint - avg : midpoint + avg].mean())
-    # The original does `while dist == 0: midpoint += 1` with no bound: when
-    # every half-chord is 0 the index walks off the end and numpy raises
-    # IndexError.  Same failure, surfaced with an explanation.
+    # The `while dist == 0: midpoint += 1` slide has no bound: when every
+    # half-chord is 0 the index walks off the end of the sorted list.  The bound
+    # below raises the same failure with an explanation instead of hanging or
+    # silently reading an empty slice.
     guard = 0
     while dist == 0:
         midpoint += 1
@@ -357,9 +352,8 @@ def altendorf_radius(half_pos, vectors, direction, avg=1):
         if midpoint + avg > len(r) or guard > 4 * len(r):
             raise IndexError(
                 "'average' radius stayed 0 after %d increments: all half-chords "
-                "of this voxel are zero, so the original `while d == 0` loop "
-                "walks past the end of the sorted list (IndexError / hang)."
-                % guard
+                "of this voxel are zero, so the `while d == 0` slide walks past "
+                "the end of the sorted list (IndexError / hang)." % guard
             )
         dist = float(r[midpoint - avg : midpoint + avg].mean())
     return dist
@@ -367,11 +361,17 @@ def altendorf_radius(half_pos, vectors, direction, avg=1):
 
 def _smooth_step(img, x, y, z, scalars, vectors, coords, limit, smoothsize,
                  radius_mode, weighted):
-    """Deterministic (out of place) smoothing over the ``(2*size+1)^3`` window."""
+    """Deterministic (out of place) smoothing over the ``(2*size+1)^3`` window.
+
+    ``radius_mode`` is the *internal* name of the geometric scalar:
+    ``"radius"`` (the Altendorf mean radius) or ``"length"`` (the mean
+    half-distance).  It is not the public ``mode`` vocabulary.
+    """
     obj = img != 0
     stack = np.stack([x, y, z])
     if weighted:
-        stack = stack * scalars  # what directional_analysis.py does
+        stack = stack * scalars  # the weighted variant: each neighbour carries
+                                  # the scalar field as a weight
 
     n = stack.shape[1:]
     r = int(smoothsize)
@@ -414,28 +414,57 @@ def _smooth_step(img, x, y, z, scalars, vectors, coords, limit, smoothsize,
         if radius_mode == "radius":
             hc = half_chords_at(img, coords[m : m + 1], vectors, limit)[0]
             dist[m] = altendorf_radius(hc[: vectors.shape[0]], vectors, unit[:, m])
-        elif radius_mode in ("length", "maxlength", "minlength"):
+        elif radius_mode == "length":
             p, q = segment_length(img, unit[:, m], coords[m : m + 1], limit)
-            if radius_mode == "length":
-                dist[m] = (p[0] + q[0]) / 2.0
-            elif radius_mode == "maxlength":
-                dist[m] = max(p[0], q[0])
-            else:
-                dist[m] = min(p[0], q[0])
+            dist[m] = (p[0] + q[0]) / 2.0
         else:
-            dist[m] = scalars[m]
+            raise ValueError("unknown radius_mode %r" % (radius_mode,))
     return unit, dist
+
+
+def _setup(img, coords, n_dir, pad=0):
+    """Common prologue: validate ``img``, build ``coords``, derive the march data.
+
+    Returns ``(img, coords, vectors, limit)`` with ``limit = 2*max(img.shape)``,
+    exactly the value the kernel uses.
+    """
+    img = np.ascontiguousarray(img)
+    if pad:
+        img = pad_image(img, pad)
+    if img.ndim != 3:
+        raise ValueError("img must be a 3-D array, got shape %r" % (img.shape,))
+
+    if coords is None:
+        coords = np.argwhere(img > 0)
+    coords = np.atleast_2d(np.asarray(coords))
+    if coords.ndim != 2 or coords.shape[1] != 3:
+        raise ValueError("coords must have shape (N, 3), got %r" % (coords.shape,))
+
+    return img, coords, directions_endpoints(n_dir), float(2 * max(img.shape))
+
+
+def _eigensystem(img, coords, vectors, limit):
+    """Orientation tensor of every voxel -> ``(eigval (N, 3), eigvec (N, 3, 3))``.
+
+    ``eigvec[m][:, k]`` is the unit eigenvector of ``eigval[m, k]``; the
+    eigenvalues are increasing.  The sign of a column is arbitrary.
+    """
+    half = half_chords_at(img, coords, vectors, limit)  # (B, 2R, 3)
+    eigval = np.empty((coords.shape[0], 3), dtype=np.float64)
+    eigvec = np.empty((coords.shape[0], 3, 3), dtype=np.float64)
+    for m in range(coords.shape[0]):
+        eigval[m], eigvec[m] = orientation_tensor(half[m])
+    return eigval, eigvec
 
 
 def local_orientation_field(
     img,
     coords=None,
     rank=2,
-    radius="length",
+    mode="length",
     n_dir=2,
     smooth=False,
     smoothsize=1,
-    smooth_radius_mode="no",
     smooth_mode="weighted",
     pad=0,
     return_eigen=False,
@@ -450,56 +479,35 @@ def local_orientation_field(
         voxel depends only on the image and on that voxel, so this is
         *exactly* equivalent to a full run -- which is what makes a fast golden
         subset possible.
+    mode : {'length', 'average'}
+        The only two scalars.  Both are geometric and both respect ``rank``:
+        they are measured along (or around) the rank-``rank`` eigenvector, so
+        the coordinate field and the scalar cannot diverge.
     pad : int
-        Zero-pad the image before computing (the reference driver used 1).
+        Zero-pad the image before computing (the golden run used 1).
     smooth_mode : {'weighted', 'unweighted'}
-        Which of the two non-equivalent Python-2 smoothing implementations to
-        emulate.  See the module docstring.
+        Which of the two neighbourhood averages to emulate.  See the module
+        docstring.
     """
-    img = np.ascontiguousarray(img)
-    if pad:
-        img = pad_image(img, pad)
-    if img.ndim != 3:
-        raise ValueError("img must be a 3-D array, got shape %r" % (img.shape,))
+    img, coords, vectors, limit = _setup(img, coords, n_dir, pad)
 
-    if coords is None:
-        coords = np.argwhere(img > 0)
-    coords = np.atleast_2d(np.asarray(coords))
-    if coords.ndim != 2 or coords.shape[1] != 3:
-        raise ValueError("coords must have shape (N, 3), got %r" % (coords.shape,))
-
-    limit = float(2 * max(img.shape))
-    vectors = directions_endpoints(n_dir)
-
-    half = half_chords_at(img, coords, vectors, limit)  # (B, 2R, 3)
-    eigval = np.empty((coords.shape[0], 3), dtype=np.float64)
-    eigvec = np.empty((coords.shape[0], 3, 3), dtype=np.float64)
-    for m in range(coords.shape[0]):
-        eigval[m], eigvec[m] = orientation_tensor(half[m])
+    eigval, eigvec = _eigensystem(img, coords, vectors, limit)
     vec = eigvec[:, :, int(rank)].astype(np.float64)
 
-    if radius == "max":
-        p, q = segment_length(img, eigvec[:, :, 1], coords, limit)
+    if mode == "length":
+        p, q = segment_length(img, vec, coords, limit)
         d = (p + q) / 2.0
-    elif radius == "min":
-        p, q = segment_length(img, eigvec[:, :, 0], coords, limit)
-        d = (p + q) / 2.0
-    elif radius == "length":
-        p, q = segment_length(img, eigvec[:, :, 2], coords, limit)
-        d = (p + q) / 2.0
-    elif radius == "eigenval":
-        d = eigval[:, int(rank)].astype(np.float64)
-    elif radius == "anisotropy":
-        d = (eigval[:, 2] - eigval[:, 1]) / (eigval[:, 2] + eigval[:, 1])
-    elif radius == "average":
+    elif mode == "average":
         r = vectors.shape[0]
+        half = half_chords_at(img, coords, vectors, limit)
         d = np.array(
             [altendorf_radius(half[m, :r], vectors, vec[m])
              for m in range(coords.shape[0])],
             dtype=np.float64,
         )
     else:
-        raise ValueError("unknown radius mode %r" % (radius,))
+        raise ValueError(
+            "unknown mode %r (expected 'length' or 'average')" % (mode,))
 
     def scatter(field):
         out = np.zeros(img.shape, dtype=np.float64)
@@ -510,9 +518,9 @@ def local_orientation_field(
     scalars = scatter(d)
 
     if smooth:
-        mode = "no" if smooth_radius_mode == "no" else smooth_radius_mode
+        radius_mode = "radius" if mode == "average" else "length"
         unit, dist = _smooth_step(
-            img, x, y, z, scalars, vectors, coords, limit, smoothsize, mode,
+            img, x, y, z, scalars, vectors, coords, limit, smoothsize, radius_mode,
             weighted=(smooth_mode == "weighted"),
         )
         cx, cy, cz = scatter(unit[0]), scatter(unit[1]), scatter(unit[2])
@@ -521,3 +529,47 @@ def local_orientation_field(
     if return_eigen:
         return x, y, z, scalars, (eigval, eigvec)
     return x, y, z, scalars
+
+
+def anisotropy_field(img, list_of_coords=None, n_dir=2, pad=0):
+    """Anisotropy map ``(lambda_max - lambda_mid) / (lambda_max + lambda_mid)``.
+
+    Same march -> tensor -> diagonalisation as
+    :func:`local_orientation_field`, with ``limit = 2 * max(img.shape)``, but
+    the tensor itself is the output: no ``rank``, no smoothing, no second march.
+    ``lambda_mid <= lambda_max`` are the two largest eigenvalues.
+
+    Returns a float64 array of ``img.shape``, zero outside ``list_of_coords``.
+    A voxel whose endpoint cloud is empty has three null eigenvalues and
+    therefore a NaN here.
+    """
+    img, coords, vectors, limit = _setup(img, list_of_coords, n_dir, pad)
+    eigval, _ = _eigensystem(img, coords, vectors, limit)
+
+    out = np.zeros(img.shape, dtype=np.float64)
+    out[coords[:, 0], coords[:, 1], coords[:, 2]] = \
+        (eigval[:, 2] - eigval[:, 1]) / (eigval[:, 2] + eigval[:, 1])
+    return out
+
+
+def eigen_orientation_field(img, list_of_coords=None, n_dir=2, pad=0):
+    """The three eigenvalues and the three eigenvectors per voxel.
+
+    Returns ``(eigenvalues, eigenvectors)`` of shape ``(3,) + img.shape`` and
+    ``(3, 3) + img.shape``, both float64 and zero outside ``list_of_coords``.
+    ``eigenvalues[k]`` is increasing at every voxel and
+    ``eigenvectors[k, :, i, j, m]`` is the unit eigenvector of
+    ``eigenvalues[k, i, j, m]``.  The sign of an eigenvector is arbitrary: only
+    the axis it spans is meaningful.
+    """
+    img, coords, vectors, limit = _setup(img, list_of_coords, n_dir, pad)
+    eigval, eigvec = _eigensystem(img, coords, vectors, limit)
+
+    values = np.zeros((3,) + img.shape, dtype=np.float64)
+    vectors_out = np.zeros((3, 3) + img.shape, dtype=np.float64)
+    ci, cj, ck = coords[:, 0], coords[:, 1], coords[:, 2]
+    for k in range(3):
+        values[k, ci, cj, ck] = eigval[:, k]
+        for c in range(3):
+            vectors_out[k, c, ci, cj, ck] = eigvec[:, c, k]
+    return values, vectors_out

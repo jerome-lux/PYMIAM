@@ -1,17 +1,17 @@
 # -*- coding: utf-8 -*-
-"""Non-regression of the port against the **Python-2 goldens** in ``tests/data``.
+"""Non-regression against the five frozen goldens in ``tests/data``.
 
-The five goldens are the only numerical truth that exists (``weave`` is dead, so
-the original code cannot be re-run).  They were produced by
-``python27/local-directions/directional_analysis_shared_array_1.0.py`` with::
+Those files are the only numerical truth that exists -- the code that produced
+them cannot be re-run -- so they are the oracle.  They were produced on
+``FILLED-PM5S-Etat0-100x100x100.vtk`` with::
 
     -i FILLED-PM5S-Etat0-100x100x100.vtk --rank 2 --mode length
     [--smooth]              ->  SCALAR-R2-*.vtk / VEC-R2-*.vtk
                                SCALAR-R2-SMOOTHED-*.vtk / VEC-R2-SMOOTHED-*.vtk
 
-How the field was actually produced (read off the py2 ``main()``, lines 680-713)
------------------------------------------------------------------------------
-``main()`` **pads the image by one voxel** before the call::
+How the field was actually produced
+-----------------------------------
+The image was **padded by one background voxel** before the call::
 
     image = np.zeros(tuple(i + 2 for i in input_image.shape), np.uint8)
     image[1:-1, 1:-1, 1:-1] = input_image
@@ -25,7 +25,7 @@ so the algorithm ran on a **102^3** image with the 100^3 object at offset
 * ``limit`` for ``compute_segment_length`` = ``0`` -> ``max(img.shape)`` = **102**
 
 and the result was cropped back to 100^3 before being written.  Reproducing the
-golden means reproducing *that*, not feeding the raw 100^3 volume: the padding
+goldens means reproducing *that*, not feeding the raw 100^3 volume: the padding
 changes ``limit``, hence ``nstep``, hence the ray marching.
 
 ``n_dir`` was **3**, not argparse's ``-n 2`` default: the whole (n_dir,
@@ -36,31 +36,32 @@ measured table is on :data:`REFERENCE_N_DIR` and is asserted by
 
 Comparison rules (not negotiable)
 ---------------------------------
-* **Scalars**: *not* element by element.  ``radius='length'`` is a ray march
+* **Scalars**: *not* element by element.  ``mode='length'`` is a ray march
   whose exit detection (``img[int(p)]``, truncation toward zero) is a
   **discontinuous** function of the eigenvector, so a residual direction of
   0.02 rad -- which is exactly what ``mean|cos| = 0.999487`` means -- moves the
   reported length by one whole step for 53 % of the volume (measured relative
   error: median 1.18e-2, i.e. ~0.23 voxel).  Two measurements prove this is
-  not a port defect:
+  not an implementation defect:
 
   1. ``march(port_vec)`` reproduces ``port_scalar`` **exactly**
      (``max|Δ| = 0``): the scalar path itself is deterministic;
   2. feeding the golden's **own stored float32 vectors** back through
      ``compute_segment_length`` reproduces ``SCALAR-R2`` on only **99.97 %**
-     of the voxels (worst relative error 0.857, on 23 voxels).  A bit-exact
-     replay of the py2 would *also* fail ``rtol = 1e-5``.
+     of the voxels (worst relative error 0.857, on 23 voxels).  The golden does
+     not even agree with *itself* at ``rtol = 1e-5``, so a bit-exact replay
+     would fail that screen too.
 
   So the scalar screen is **distributional, in ray-marching steps** (the step
-  is measured from the port's own eigenvector, not assumed), plus a **tight**
+  is measured from the computed eigenvector, not assumed), plus a **tight**
   comparison of the field statistics -- min, max, mean, median, eight
   quantiles, Kolmogorov-Smirnov -- which is where ``limit``, ``nstep``,
-  ``radius`` and the rank are actually pinned.  One narrow strict statement
+  ``mode`` and the rank are actually pinned.  One narrow strict statement
   survives: where ``|cos| == 1.0`` exactly, the scalar agrees to float32
   quantisation on 46 of 46 voxels.
 * **Vectors**: **never** component by component.  ``np.linalg.eig`` does not
-  fix the sign of an eigenvector, so a perfectly faithful port returns a
-  ``VEC-R2`` with globally flipped components and ``np.allclose(x, x_golden)``
+  fix the sign of an eigenvector, so a perfectly faithful implementation returns
+  a ``VEC-R2`` with globally flipped components and ``np.allclose(x, x_golden)``
   would report it as broken.  The screen is the per-voxel **absolute cosine**
   ``|v_calc . v_golden| / (|v_calc| |v_golden|)``, with a per-voxel floor of
   0.99 (``arccos 0.99 = 8.1 deg``) applied to a **1 % outlier budget** rather
@@ -71,29 +72,29 @@ Comparison rules (not negotiable)
 
 The SMOOTHED goldens are a **coherence check, not a regression**
 ---------------------------------------------------------------
-They were produced by the py2 **Gauss-Seidel** smoother, whose traversal order
-came from ``multiprocessing.Pool.map`` over unordered chunks -- an order no
-reimplementation can reproduce, before *or* after the Jacobi fix.  The Jacobi
-rewrite makes the port deterministic; it does not, and cannot, make it equal to
-a Gauss-Seidel result.  So a strict comparison there has no meaning: it is not a
-tolerance to widen, it is a comparison to not make.  What is checked instead is
-that the smoothed field is *the same field, smoothed*: same support, same
-magnitude range, same spatial correlation with the unsmoothed field, and unit
-vectors.  See ``test_smoothed_goldens_are_a_coherence_check_not_a_regression``.
+They were produced by a **Gauss-Seidel** smoother, whose traversal order came
+from ``multiprocessing.Pool.map`` over unordered chunks -- an order no
+reimplementation can reproduce, whichever scheme it uses.  A Jacobi pass with a
+double buffer makes the result deterministic; it does not, and cannot, make it
+equal to a Gauss-Seidel result.  So a strict comparison there has no meaning: it
+is not a tolerance to widen, it is a comparison to not make.  What is checked
+instead is that the smoothed field is *the same field, smoothed*: same support,
+same magnitude range, same spatial correlation with the unsmoothed field, and
+unit vectors.  See ``test_smoothed_goldens_are_a_coherence_check_not_a_regression``.
 
-Trap A -- the 1-ulp discontinuity (inherited from the py2)
----------------------------------------------------------
-The walk samples ``img[int(p0), int(p1), int(p2)]`` (truncation toward zero, as
-in C++).  The half-chord is therefore **discontinuous** at 1 ulp of the
-direction: ``stepsize = 0.9999999999999999`` instead of ``1.0`` keeps
-``int(p)`` on the current voxel for one extra step.  Measured by the developer:
-on an edge voxel whose eigenvector is exactly axis-aligned, two LAPACKs that
-differ by 1 ulp give ``d = 0.5`` or ``d = 1.5``.  That is the py2 rule, not a
-port bug.  Consequence: ``radius='min'`` / ``radius='max'`` at ``rank=0`` or
-``rank=1`` are **not comparable** to the golden, and edge voxels are doubtful
-even at ``rank=2``.  Those combinations exist below, explicitly marked
-``xfail(strict=True)`` with the reason -- never presented as green, never
-skipped silently.
+Trap A -- the 1-ulp discontinuity of the ray march
+-------------------------------------------------
+The walk samples ``img[int(p0), int(p1), int(p2)]`` (truncation toward zero).
+The half-chord is therefore **discontinuous** at 1 ulp of the direction:
+``stepsize = 0.9999999999999999`` instead of ``1.0`` keeps ``int(p)`` on the
+current voxel for one extra step.  Measured by the developer: on an edge voxel
+whose eigenvector is exactly axis-aligned, two LAPACKs that differ by 1 ulp give
+``d = 0.5`` or ``d = 1.5``.  That is a property of the step function, not a
+defect of any implementation.  Consequence: a scalar taken at ``rank=0`` or
+``rank=1`` is measured along another eigenvector and is **not comparable** to
+the rank-2 golden, and edge voxels are doubtful even at ``rank=2``.  Those
+combinations exist below, explicitly marked ``xfail(strict=True)`` with the
+reason -- never presented as green, never skipped silently.
 """
 
 import os
@@ -117,12 +118,13 @@ VECTOR_SMOOTH_VTK = "VEC-R2-SMOOTHED-FILLED-PM5S-Etat0-100x100x100.vtk"
 #: ``limit`` for ``compute_half_chords`` = ``2 * max(img.shape)``; see above.
 PY2_PAD = 1
 
-#: ``smooth_radius_mode`` the SMOOTHED goldens were produced with.  The py2 CLI
-#: declares ``--smoothmode`` with ``default="radius"``
-#: (``directional_analysis.py`` line 67), *not* the module default ``'no'``.
-#: Measured discriminator: golden mean 3.4779 / max 8.9209; the port gives
-#: 3.8821 / 9.1981 in 'radius' against 18.6237 / 55.9891 in 'length'.
-PY2_SMOOTH_RADIUS_MODE = "radius"
+#: The SMOOTHED goldens were produced with ``mode="average"``, not
+#: ``mode="length"``: the mean of the smoothed golden is 3.4779 and its max
+#: 8.9209, and ``mode`` discriminates between the two by a factor 5.4 on the
+#: mean.  Measured on the same volume: ``mode="average"`` gives mean 3.8821 /
+#: max 9.1981, ``mode="length"`` gives 18.6237 / 55.9891.  ``mode`` governs the
+#: smoothed pass too, since both modes are geometric and the scalar is
+#: recomputed on the smoothed direction (``docs/API.md`` §4).
 
 #: tolerance policy, all measured or derived -- see ``docs/API.md`` §6
 SCALAR_RTOL = harness.RTOL                       # 1e-5, float32 golden
@@ -133,8 +135,8 @@ MIN_COS = harness.DEFAULT_MIN_COS                # 0.99 == 8.1 deg
 GOLDEN_OBJECT_VOXELS = 78722      # img > 0
 GOLDEN_SCORED_VOXELS = 78721      # voxels carrying a value
 #: the single object voxel the goldens carry no value for.  It sits on the
-#: i = 0 face of the volume: the py2 padded the image, so that face is a
-#: background plane, and the py2 C++ indexed ``img`` with no bounds check.
+#: i = 0 face of the volume: the golden run padded the image, so that face is a
+#: background plane, and the ray march indexed ``img`` with no bounds check.
 GOLDEN_VOID_VOXEL = (0, 17, 64)
 
 
@@ -163,7 +165,7 @@ def golden_image(data_dir):
 
 @pytest.fixture(scope="module")
 def padded_image(golden_image):
-    """The image **as the py2 driver built it**: 102^3, object at (1, 1, 1)."""
+    """The image **as the golden run built it**: 102^3, object at (1, 1, 1)."""
     return _pad(golden_image, PY2_PAD)
 
 
@@ -184,7 +186,7 @@ def mask(golden_image):
 
 
 def _crop(field, k=PY2_PAD):
-    """Undo the py2 padding: drop the 1-voxel background frame."""
+    """Undo the padding: drop the 1-voxel background frame."""
     return field[..., k:-k, k:-k, k:-k] if field.ndim == 4 else \
         field[k:-k, k:-k, k:-k]
 
@@ -205,22 +207,22 @@ def _crop(field, k=PY2_PAD):
 #: ==========  ======  ==========  =========  ========
 #:
 #: So the goldens were produced with ``n_dir=3`` (109 directions) **and** the
-#: one-voxel border -- not with argparse's ``-n 2`` default, which is what
-#: :func:`_port_field` used to pass.  ``n_dir=2`` + border loses a factor 20
-#: in the number of badly oriented voxels (16003 vs 452).
+#: one-voxel border -- not with argparse's ``-n 2`` default.  ``n_dir=2`` +
+#: border loses a factor 20 in the number of badly oriented voxels (16003 vs
+#: 452).
 REFERENCE_N_DIR = 3
 
 
 def _port_field(lof, img, pad_k=PY2_PAD, **kwargs):
-    """Run the port on the padded image and crop the result back.
+    """Run the field on the padded image and crop the result back.
 
     ``pad_k`` is the border applied *before* the call and undone *after* it.
-    It defaults to the py2 driver's own 1-voxel frame; ``pad_k=0`` reproduces
+    It defaults to the 1-voxel frame of the golden run; ``pad_k=0`` reproduces
     the "no border" cell of the configuration grid.
     """
     padded = _pad(img, pad_k) if pad_k else np.ascontiguousarray(img)
-    opts = dict(rank=2, radius="length", n_dir=REFERENCE_N_DIR, smooth=False,
-                smoothsize=1, smooth_radius_mode="no", parallel=True)
+    opts = dict(rank=2, mode="length", n_dir=REFERENCE_N_DIR, smooth=False,
+                smoothsize=1, parallel=True)
     opts.update(kwargs)
     x, y, z, s = lof(padded, **opts)
     if pad_k:
@@ -246,12 +248,12 @@ def test_golden_support_is_pinned(goldens, mask):
         support = g if g.ndim == 3 else np.linalg.norm(g, axis=0)
         nz = support > 0
         assert int(nz.sum()) == GOLDEN_SCORED_VOXELS, (
-            "%s : support = %d, attendu %d" % (name, int(nz.sum()),
-                                                GOLDEN_SCORED_VOXELS))
-        assert not np.any(nz & ~mask), "%s : valeurs hors de l'objet" % name
+            "%s: support = %d, expected %d" % (name, int(nz.sum()),
+                                               GOLDEN_SCORED_VOXELS))
+        assert not np.any(nz & ~mask), "%s: values outside the object" % name
         void = np.argwhere(mask & ~nz)
         assert void.tolist() == [list(GOLDEN_VOID_VOXEL)], (
-            "%s : le voxel sans valeur a bouge, il vaut %r"
+            "%s: the valueless voxel moved, it is now at %r"
             % (name, void.tolist()))
 
     # the scalar support and the vector support are the *same* set
@@ -262,24 +264,25 @@ def test_golden_support_is_pinned(goldens, mask):
 def test_the_void_voxel_is_reported_not_hidden(goldens, mask):
     """Explicit test for the one voxel the goldens leave empty.
 
-    It is ``(0, 17, 64)``, on the ``i = 0`` face.  The py2 padded the image by
-    one voxel, so that face is a background plane; the py2 C++ then indexed
-    ``img`` **without any bounds check** when it marched, and read outside the
-    array.  A voxel whose every ray leaves immediately through that face gets a
-    null half-chord cloud, hence a null tensor and hence no direction.
+    It is ``(0, 17, 64)``, on the ``i = 0`` face.  The image was padded by one
+    voxel, so that face is a background plane; the march then indexed ``img``
+    **without any bounds check** and read outside the array.  A voxel whose
+    every ray leaves immediately through that face gets a null half-chord cloud,
+    hence a null tensor and hence no direction.
 
-    The port, which reads out-of-image as background, gives it a value.  That
-    is a deliberate, documented deviation (``docs/API.md`` §6, "Hors image"),
-    so the support mismatch is asserted here rather than papered over: if a
-    future change makes the port agree on this voxel, this test goes red and
-    the deviation has to be retired consciously.
+    Reading out-of-image as background gives it a value.  That is a deliberate,
+    documented deviation (``docs/API.md`` §6, "outside the image"), so the
+    support mismatch is asserted here rather than papered over: if a future
+    change makes the computation agree on this voxel, this test goes red and the
+    deviation has to be retired consciously.
     """
     void = np.asarray(GOLDEN_VOID_VOXEL)
-    assert mask[tuple(void)], "le voxel_signale n'est plus dans l'objet"
+    assert mask[tuple(void)], "the reported voxel is no longer in the object"
     for name in ("scalar", "vector"):
         g = goldens[name]
         v = g[tuple(void)] if g.ndim == 3 else g[:, void[0], void[1], void[2]]
-        assert np.all(v == 0), "%s : attendu 0 sur le voxel sans valeur" % name
+        assert np.all(v == 0), ("%s: expected 0 on the valueless voxel"
+                                % name)
 
 
 @pytest.fixture(scope="module")
@@ -320,7 +323,7 @@ def walk_step(vec, limit):
 @pytest.fixture(scope="module")
 def strict_field(local_orientation_field, golden_image):
     return _port_field(local_orientation_field, golden_image,
-                       rank=2, radius="length", smooth=False)
+                       rank=2, mode="length", smooth=False)
 
 
 def test_the_reference_configuration_is_n_dir_3_with_a_one_voxel_border(
@@ -357,15 +360,15 @@ def test_the_reference_configuration_is_n_dir_3_with_a_one_voxel_border(
     no_border = mean_cos(_port_field(lof, golden_image, pad_k=0,
                                    n_dir=REFERENCE_N_DIR))
 
-    print("\n[configuration de reference] n_dir=3 pad=1 -> mean|cos|=%.6f ; "
+    print("\n[reference configuration] n_dir=3 pad=1 -> mean|cos|=%.6f ; "
           "n_dir=2 pad=1 -> %.6f ; n_dir=3 pad=0 -> %.6f"
           % (ref, wrong_ndir, no_border))
     assert REFERENCE_N_DIR == 3, (
-        "la configuration de reference a ete changee : n_dir=%r. n_dir=2 "
-        "donne mean|cos|=0.9775 (sans bord) / 0.9822 (avec bord) et rate la "
-        "reproduction des goldens." % (REFERENCE_N_DIR,))
-    assert PY2_PAD == 1, "le bord d'un voxel est obligatoire (5076 voxels " \
-                         "d'objet touchent la face du volume)"
+        "the reference configuration was changed: n_dir=%r. n_dir=2 gives "
+        "mean|cos|=0.9775 (no border) / 0.9822 (with border) and misses the "
+        "reproduction of the goldens." % (REFERENCE_N_DIR,))
+    assert PY2_PAD == 1, ("the one-voxel border is mandatory (5076 object "
+                          "voxels touch the face of the volume)")
     # The two levels are pinned, then the *separation* is checked against the
     # separation of the two thresholds themselves: measured gaps are 0.01729
     # (n_dir=2) and 0.00793 (no border), while the pinned floors sit 0.014 and
@@ -375,11 +378,11 @@ def test_the_reference_configuration_is_n_dir_3_with_a_one_voxel_border(
     assert wrong_ndir <= 0.985, wrong_ndir
     assert no_border <= 0.993, no_border
     assert ref - wrong_ndir >= (0.999 - 0.985), (
-        "n_dir=2 vs n_dir=3 : ecart mesure %.6f, plus petit que l'ecart entre "
-        "les deux bornes (0.014)" % (ref - wrong_ndir))
+        "n_dir=2 vs n_dir=3: measured gap %.6f, smaller than the gap between "
+        "the two bounds (0.014)" % (ref - wrong_ndir))
     assert ref - no_border >= (0.999 - 0.993), (
-        "avec/sans bord : ecart mesure %.6f, plus petit que l'ecart entre les "
-        "deux bornes (0.006)" % (ref - no_border))
+        "with/without border: measured gap %.6f, smaller than the gap between "
+        "the two bounds (0.006)" % (ref - no_border))
 
 
 def test_unsmoothed_scalar_is_float32_exact_where_the_direction_is_reproduced(
@@ -393,7 +396,7 @@ def test_unsmoothed_scalar_is_float32_exact_where_the_direction_is_reproduced(
     full step, for half the volume -- so no per-voxel relative tolerance is
     attainable and none is asserted here.
 
-    Where the port's eigenvector *is* the golden's to float64 precision, the
+    Where the computed eigenvector *is* the golden's to float64 precision, the
     march is the same march: the scalar must then agree to the float32
     quantisation of the golden, and nothing is relaxed.
 
@@ -409,15 +412,15 @@ def test_unsmoothed_scalar_is_float32_exact_where_the_direction_is_reproduced(
     what is asserted.
     """
     lof = local_orientation_field          # noqa: F841 - documented above
-    x, y, z, s = _port_field(lof, golden_image, rank=2, radius="length",
+    x, y, z, s = _port_field(lof, golden_image, rank=2, mode="length",
                             n_dir=REFERENCE_N_DIR, smooth=False,
                             dtype=np.float64)
     gv = goldens["vector"]
     cos = harness.absolute_cosine((x, y, z), gv, scored_mask).cos
     idx = np.flatnonzero(cos >= 1.0 - 1e-8)   # |cos| at float64 resolution
     assert idx.size >= 20, (
-        "le sous-ensemble 'direction identique' s'est effondre : %d voxels. "
-        "Le test strict ne prouverait plus rien." % idx.size)
+        "the 'identical direction' subset has collapsed: %d voxels. The strict "
+        "test would no longer prove anything." % idx.size)
 
     # same voxels, expressed as a mask so compare_scalars can use it
     sel = np.zeros(scored_mask.shape, dtype=bool)
@@ -426,11 +429,11 @@ def test_unsmoothed_scalar_is_float32_exact_where_the_direction_is_reproduced(
     cmp_ = harness.compare_scalars(s, goldens["scalar"], sel,
                                    rtol=SCALAR_RTOL,
                                    atol_fraction=SCALAR_ATOL_FRACTION)
-    print("\n[scalaire strict, |cos| = 1 - 1e-8] n=%d  n_bad=%d  max|Δ|=%.4g voxel"
+    print("\n[strict scalar, |cos| = 1 - 1e-8] n=%d  n_bad=%d  max|Δ|=%.4g voxel"
           % (cmp_.n, cmp_.n_bad, cmp_.max_abs))
     assert cmp_.n_bad == 0, (
-        "la ou le vecteur propre est identique au golden, le scalaire doit "
-        "etre identique : n_bad=%d max|Δ|=%.4g" % (cmp_.n_bad, cmp_.max_abs))
+        "where the eigenvector is identical to the golden's, the scalar must "
+        "be identical too: n_bad=%d max|Δ|=%.4g" % (cmp_.n_bad, cmp_.max_abs))
     assert cmp_.max_abs <= 1e-3, cmp_.max_abs
 
 
@@ -455,15 +458,15 @@ def test_unsmoothed_scalar_error_is_bounded_in_walk_steps(
 
     Two measurements make this an argument rather than an excuse:
 
-    * the port is internally consistent -- ``march(port_vec)`` reproduces
+    * the computation is internally consistent -- ``march(port_vec)`` reproduces
       ``port_scalar`` **exactly** (``max|Δ| = 0``), so the scalar path itself
       is deterministic and has no bug;
     * the golden is **not** self-consistent at ``rtol=1e-5``: feeding the
       golden's *own stored float32 vectors* back through
       ``compute_segment_length`` reproduces ``SCALAR-R2`` on only 99.97 % of
       the voxels (median rel. 7.5e-7, worst 0.857 on 23 voxels).  A
-      bit-exact replay of the py2 would therefore *also* fail a strict
-      ``rtol=1e-5`` screen.  No tolerance can pass, so none is claimed.
+      bit-exact replay would therefore *also* fail a strict ``rtol=1e-5``
+      screen.  No tolerance can pass, so none is claimed.
 
     The threshold is therefore expressed in steps and **derived from the
     measurement below**, not chosen by hand: measured on the reference run
@@ -483,7 +486,7 @@ def test_unsmoothed_scalar_error_is_bounded_in_walk_steps(
     themselves, not an estimate -- see
     :func:`test_the_field_statistics_screen_detects_a_known_value_drift`):
 
-    * a uniform 0.2 deg rotation of the port's own vectors: ``p90`` 1.500 ->
+    * a uniform 0.2 deg rotation of the computed vectors: ``p90`` 1.500 ->
       1.898, fires;
     * 0.5 deg: ``p50`` 0.0758 -> 0.380, ``frac > 1.5`` 0.1097 -> 0.1565, fires;
     * 1 deg: six assertions fire.
@@ -496,7 +499,7 @@ def test_unsmoothed_scalar_error_is_bounded_in_walk_steps(
     ====================================  =========  ==========
     """
     _, _, _, s = strict_field
-    limit = float(max(padded_image.shape))          # == limit_seg of the port
+    limit = float(max(padded_image.shape))      # == limit_seg of the kernel
     step = walk_step(np.stack(strict_field[:3])[:, scored_mask], limit)
 
     d, rel, ns = _scalar_distribution(s[scored_mask],
@@ -507,12 +510,12 @@ def test_unsmoothed_scalar_error_is_bounded_in_walk_steps(
         rel_med=float(np.median(rel)),
         step_med=float(np.median(step)), step_min=float(step.min()),
         step_max=float(step.max()))
-    print("\n[scalaire, ecarts] n=%d  |Δ| med=%.4g p90=%.4g p99=%.4g max=%.4g "
-          "voxel ; relatif median=%.4g ; pas med=%.4g (%.4f..%.4f)"
+    print("\n[scalar, gaps] n=%d  |Δ| med=%.4g p90=%.4g p99=%.4g max=%.4g "
+          "voxel ; relative median=%.4g ; step med=%.4g (%.4f..%.4f)"
           % (d.size, measured["med"], measured["p90"], measured["p99"],
              measured["mx"], measured["rel_med"], measured["step_med"],
              measured["step_min"], measured["step_max"]))
-    print("[scalaire, en pas]  med=%.4g p90=%.4g p99=%.4g max=%.4g ; "
+    print("[scalar, in steps]  med=%.4g p90=%.4g p99=%.4g max=%.4g ; "
           "frac>1.5=%.5f frac>3=%.5f"
           % (np.median(ns), np.percentile(ns, 90), np.percentile(ns, 99),
              ns.max(), (ns > 1.5).mean(), (ns > 3.0).mean()))
@@ -534,13 +537,13 @@ def test_unsmoothed_scalar_field_statistics_match_the_golden(
     in both directions, so the distribution barely moves.  These statistics are
     2 to 4 orders of magnitude tighter than the per-voxel error, and they are
     what actually pins ``limit``, ``nstep``, ``radius`` and the rank: a wrong
-    ``smooth_radius_mode`` moves the mean by a factor 5.4, a missing border
+    ``radius`` mode moves the mean by a factor 5.4, a missing border
     changes the tail, a wrong ``rank`` swaps the whole orientation field.
 
-    Measured (port vs golden, on the 78721 scored voxels):
+    Measured (computed vs golden, on the 78721 scored voxels):
 
     ==============  =============  ============  ==============
-    statistic        golden         port          rel. diff
+    statistic        golden       computed        rel. diff
     ==============  =============  ============  ==============
     min             0.499998      0.500000      +3e-06 (abs)
     max            55.989174     55.989130      -1.8e-06
@@ -564,9 +567,9 @@ def test_unsmoothed_scalar_field_statistics_match_the_golden(
     rep = []
     # -- extremal values: the tightest numbers in the whole file
     assert float(sb.max()) == pytest.approx(float(gb.max()), rel=1e-4), (
-        "maximum : %.9g vs %.9g" % (float(sb.max()), float(gb.max())))
+        "maximum: %.9g vs %.9g" % (float(sb.max()), float(gb.max())))
     assert float(sb.min()) == pytest.approx(float(gb.min()), abs=1e-3), (
-        "minimum : %.9g vs %.9g" % (float(sb.min()), float(gb.min())))
+        "minimum: %.9g vs %.9g" % (float(sb.min()), float(gb.min())))
     # -- location and scale
     assert float(sb.mean()) == pytest.approx(float(gb.mean()), rel=0.01)
     assert float(np.median(sb)) == pytest.approx(float(np.median(gb)), rel=0.01)
@@ -578,22 +581,23 @@ def test_unsmoothed_scalar_field_statistics_match_the_golden(
         gq, sq = float(np.percentile(gb, q)), float(np.percentile(sb, q))
         rep.append((q, gq, sq, 100.0 * (sq - gq) / gq))
         assert sq == pytest.approx(gq, rel=0.03), (
-            "quantile p%d : %.9g vs %.9g (%+.3f %%)" % (q, sq, gq, rep[-1][3]))
+            "quantile p%d: %.9g vs %.9g (%+.3f %%%)" % (q, sq, gq, rep[-1][3]))
     for q in (0, 1):
         gq, sq = float(np.percentile(gb, q)), float(np.percentile(sb, q))
         assert abs(sq - gq) <= 0.5, (
-            "quantile p%d : |Δ|=%.4g voxel (> 0.5)" % (q, abs(sq - gq)))
+            "quantile p%d: |Δ|=%.4g voxel (> 0.5)" % (q, abs(sq - gq)))
 
     # -- no systematic bias: the error is a march quantisation, not a drift
     signed = float((sb - gb).mean()) / float(gb.mean())
     frac_pos = float((sb > gb).mean())
     ks = _kolmogorov(gb, sb)
-    print("\n[statistiques] min=%.6f/%.6f max=%.6f/%.6f mean=%.5f/%.5f "
-          "med=%.5f/%.5f  biais signe=%+.5f  frac>0=%.4f  KS=%.6f"
+    print("\n[statistics] min=%.6f/%.6f max=%.6f/%.6f mean=%.5f/%.5f "
+          "med=%.5f/%.5f  signed bias=%+.5f  frac>0=%.4f  KS=%.6f"
           % (float(gb.min()), float(sb.min()), float(gb.max()),
              float(sb.max()), float(gb.mean()), float(sb.mean()),
              float(np.median(gb)), float(np.median(sb)), signed, frac_pos, ks))
-    print("[quantiles] " + "  ".join("p%g:%+.3f%%" % (q, d) for q, _, _, d in rep))
+    print("[quantiles] "
+          + "  ".join("p%g:%+.3f%%" % (q, d) for q, _, _, d in rep))
     assert abs(signed) <= 0.01, signed
     assert 0.40 <= frac_pos <= 0.60, frac_pos
     assert ks <= 0.010, ks
@@ -608,7 +612,7 @@ def test_the_field_statistics_screen_detects_a_known_value_drift(
     """Mission 4: the *statistics* screen must be able to fail.
 
     A distributional screen is only credible if it is shown to react.  The
-    port's own field is scaled by ``factor`` and put through **the same
+    computed field is scaled by ``factor`` and put through **the same
     thresholds** as ``test_unsmoothed_scalar_field_statistics_match_the_golden``
     and ``test_unsmoothed_scalar_error_is_bounded_in_walk_steps`` -- no
     separate, looser code path.
@@ -619,7 +623,7 @@ def test_the_field_statistics_screen_detects_a_known_value_drift(
     threshold                    reference  x1.001     x1.01
     ===========================  =========  =========  =========
     ``max`` relative drift       1.8e-06    1.0e-03    1.0e-02
-    fraction ``port > golden``   0.4579     0.99999    1.00000
+    fraction ``computed > golden`` 0.4579   0.99999    1.00000
     KS                           0.00432    0.00849    0.01117
     ``p50(|Δ|/step)``            0.0758     0.0769     0.3150
     signed bias                  -0.00450   -0.00351   +0.00545
@@ -637,13 +641,13 @@ def test_the_field_statistics_screen_detects_a_known_value_drift(
     Full measured sensitivity of the step screen, for the record::
 
         perturbation                       p50(|Δ|/step)  p90    verdict
-        reference                             0.0758     1.500  vert
-        scalar x1.01                          0.3150     1.640  rouge
-        scalar x1.1                           1.450      4.500  rouge
-        uniform noise +-10%                   0.7895     3.041  rouge
-        port vectors rotated by 0.2 deg        0.1267     1.898  rouge
-        port vectors rotated by 0.5 deg        0.3800     2.500  rouge
-        port vectors rotated by 1.0 deg        0.5000     3.490  rouge
+        reference                             0.0758     1.500  green
+        scalar x1.01                          0.3150     1.640  red
+        scalar x1.1                           1.450      4.500  red
+        uniform noise +-10%                   0.7895     3.041  red
+        vectors rotated by 0.2 deg            0.1267     1.898  red
+        vectors rotated by 0.5 deg            0.3800     2.500  red
+        vectors rotated by 1.0 deg            0.5000     3.490  red
 
     The direction rows matter: the vector screen's ``mean|cos| >= 0.999`` floor
     only resolves a *uniform* degradation of about 1.8 deg (since a rotation of
@@ -654,7 +658,7 @@ def test_the_field_statistics_screen_detects_a_known_value_drift(
     _, _, _, s = strict_field
     gb = goldens["scalar"][scored_mask]
     sb = (s * factor)[scored_mask]
-    limit = float(max(padded_image.shape))          # limit_seg of the port
+    limit = float(max(padded_image.shape))      # limit_seg of the kernel
     step = walk_step(np.stack(strict_field[:3])[:, scored_mask], limit)
     p50 = float(np.percentile(np.abs(sb - gb) / step, 50))
 
@@ -667,14 +671,14 @@ def test_the_field_statistics_screen_detects_a_known_value_drift(
         fires.add("KS")
     if p50 > 0.15:
         fires.add("p50")
-    print("\n[derive x%g] max rel=%+.4g  frac>0=%.5f  KS=%.6f  p50=%.4g  "
-          "biais=%+.5f  -> %s"
+    print("\n[drift x%g] max rel=%+.4g  frac>0=%.5f  KS=%.6f  p50=%.4g  "
+          "bias=%+.5f  -> %s"
           % (factor, float(sb.max()) / float(gb.max()) - 1.0,
              float((sb > gb).mean()), _kolmogorov(gb, sb), p50,
              float((sb - gb).mean()) / float(gb.mean()), sorted(fires)))
     assert fires == expect_fires, (
-        "x%g : les assertions qui sautent sont %s, la calibration du test "
-        "attend %s" % (factor, sorted(fires), sorted(expect_fires)))
+        "x%g: the assertions that fire are %s, the test calibration expects %s"
+        % (factor, sorted(fires), sorted(expect_fires)))
 
 
 def _kolmogorov(a, b):
@@ -711,7 +715,7 @@ def test_unsmoothed_vectors_match_the_golden(strict_field, goldens, mask):
       measured, so a 1.7x margin.
 
     Resolution limit, stated so nobody mistakes it for more than it is: a
-    uniform rotation of the port's vectors by ``theta`` degrades ``mean|cos|``
+    uniform rotation of the computed vectors by ``theta`` degrades ``mean|cos|``
     by ``~theta^2/2``, so the 0.999 floor corresponds to ``theta ~ 1.8 deg``.
     This screen does **not** resolve a uniform degradation below ~2 deg; the
     distributional scalar screen below is what reacts there.
@@ -721,7 +725,7 @@ def test_unsmoothed_vectors_match_the_golden(strict_field, goldens, mask):
                                    min_cos=MIN_COS)
     budget = 0.01 * cmp_.n
     report = (
-        "vecteurs non lisses vs golden : n=%d  mean|cos|=%.9f  p01=%.9f  "
+        "unsmoothed vectors vs golden: n=%d  mean|cos|=%.9f  p01=%.9f  "
         "min|cos|=%.9f  n_bad(<%.2f)=%d (%.4f %%, budget %.0f)"
         % (cmp_.n, cmp_.mean_cos, cmp_.p01_cos, cmp_.min_cos, MIN_COS,
            cmp_.n_bad, 100.0 * cmp_.n_bad / cmp_.n, budget))
@@ -738,10 +742,10 @@ def test_the_golden_comparison_rule_is_sign_invariant(strict_field, goldens,
     not on the **sign**: flipping every component of the computed field, or
     flipping it voxel by voxel, must leave the cosine result *bit for bit*
     unchanged.  ``np.allclose(x, x_golden)`` has neither property, which is
-    exactly why it is forbidden here (``docs/API.md`` §6: ``np.linalg.eig`` ne
-    fixe pas le signe).
+    exactly why it is forbidden here (``docs/API.md`` §6: ``np.linalg.eig`` does
+    not fix the sign).
 
-    It deliberately does **not** assert that the port agrees with the golden:
+    It deliberately does **not** assert agreement with the golden:
     that is the job of ``test_unsmoothed_vectors_match_the_golden``, and mixing
     the two would make this guard rail fail for the wrong reason.
     """
@@ -757,20 +761,20 @@ def test_the_golden_comparison_rule_is_sign_invariant(strict_field, goldens,
                                         mask_vec).cos
 
     assert base.size == GOLDEN_SCORED_VOXELS
-    assert np.array_equal(base, glob), "le signe global doit etre invisible"
+    assert np.array_equal(base, glob), "the global sign must be invisible"
     assert np.array_equal(base, per_voxel), (
-        "un signe par voxel doit etre invisible")
+        "a per-voxel sign must be invisible")
     # ... and the forbidden rule does react to the very same data
     assert not np.array_equal(x, g[0]), (
-        "si x == golden_x, ce test ne prouve plus rien : le port aurait "
-        "exactement les memes bits, signe compris")
+        "if x == golden_x this test proves nothing any more: the computation "
+        "would have exactly the same bits, sign included")
 
     # measured, reported, not asserted: the component-wise screen on this data
     flips = sum(int(np.sum((x, y, z)[c] * g[c] < 0)) for c in range(3))
     n_cmp = sum(int(np.count_nonzero(~np.isclose((x, y, z)[c], g[c], atol=1e-6)))
                 for c in range(3))
-    print("\n[garde-fou] signes opposes sur %d composantes, "
-          "composante-par-composante en desaccord sur %d valeurs sur %d"
+    print("\n[guard rail] opposite signs on %d components, "
+          "component-wise disagreement on %d values out of %d"
           % (flips, n_cmp, 3 * int(mask_vec.sum())))
 
 
@@ -781,45 +785,42 @@ def test_the_golden_comparison_rule_is_sign_invariant(strict_field, goldens,
 
 @pytest.fixture(scope="module")
 def smoothed_field(local_orientation_field, golden_image):
-    # ``smooth_radius_mode='radius'``, NOT 'length': the py2 CLI declares
-    # ``--smoothmode`` with ``default="radius"`` (directional_analysis.py,
-    # line 67), and that is what produced SCALAR-R2-SMOOTHED.  Measured on the
-    # golden: mean = 3.4779, max = 8.9209.  The port gives
-    #   mode='radius'     mean = 3.8821  max =  9.1981   <- the right one
-    #   mode='length'     mean = 18.6237 max = 55.9891
-    #   mode='minlength'  mean =  8.7427 max = 51.5100
-    #   mode='maxlength'  mean = 28.5047 max = 102.0
-    #   mode='no'         mean = 18.9787 max = 55.9891
-    # so 'length' is off by a factor 5.4 on the mean: choosing the wrong mode
-    # would have produced a meaningless coherence check.
+    # ``mode='average'``, NOT 'length': that is what produced
+    # SCALAR-R2-SMOOTHED.  Measured on the golden: mean = 3.4779,
+    # max = 8.9209.  The computation gives
+    #   mode='average'  mean = 3.8821  max =  9.1981   <- the right one
+    #   mode='length'   mean = 18.6237 max = 55.9891
+    # so 'length' is off by a factor 5.4 on the mean: choosing the wrong
+    # mode would have produced a meaningless coherence check.
     return _port_field(local_orientation_field, golden_image,
-                       rank=2, radius="length", smooth=True,
-                       smoothsize=1, smooth_radius_mode=PY2_SMOOTH_RADIUS_MODE)
+                       rank=2, mode="average", smooth=True,
+                       smoothsize=1)
 
 
 def test_smoothed_goldens_are_a_coherence_check_not_a_regression(
         smoothed_field, goldens, mask):
     """Why this test does not compare the smoothed field to the smoothed golden.
 
-    The py2 smoother was **Gauss-Seidel**: ``x[i, j, k]`` was rewritten while
-    the neighbourhood of a *later* voxel was still being read, so the result
-    depended on the order ``multiprocessing.Pool.map`` handed the chunks out.
-    That order is gone, and no reimplementation -- Gauss-Seidel or Jacobi --
-    can reproduce it.  Replacing the smoother by a Jacobi double buffer makes
-    the port **deterministic** (see ``test_smoothing_determinism.py``); it does
-    not make it **equal to a Gauss-Seidel result**.
+    The smoother that produced them was **Gauss-Seidel**: ``x[i, j, k]`` was
+    rewritten while the neighbourhood of a *later* voxel was still being read,
+    so the result depended on the order ``multiprocessing.Pool.map`` handed the
+    chunks out.  That order is gone, and no reimplementation -- Gauss-Seidel or
+    Jacobi -- can reproduce it.  A Jacobi double buffer makes the result
+    **deterministic** (see ``test_smoothing_determinism.py``); it does not make
+    it **equal to a Gauss-Seidel result**.
 
     So a strict comparison here would be a comparison to a random draw from an
     order-dependent distribution.  It is not a tolerance to widen: there is no
     value of ``rtol`` that makes it meaningful.  What *is* meaningful, and is
-    checked below, is that the port's smoothed field describes the same object
+    checked below, is that the computed smoothed field describes the same object
     as the golden's smoothed field.
     """
     x, y, z, s = smoothed_field
     gs, gv = goldens["scalar_smooth"], goldens["vector_smooth"]
 
     # -- support: identical to the unsmoothed golden up to the single void
-    #    voxel, i.e. the smoothing lost nothing.  The port fills the void voxel
+    #    voxel, i.e. the smoothing lost nothing.  Reading out-of-image as
+    #    background fills the void voxel
     #    (0, 17, 64) where the goldens leave it empty (see
     #    test_the_void_voxel_is_reported_not_hidden), so a difference of
     #    exactly 1 is the expected, documented value -- not a drift.
@@ -827,7 +828,7 @@ def test_smoothed_goldens_are_a_coherence_check_not_a_regression(
     n_g = int(np.count_nonzero(gs > 0))
     assert n_g == GOLDEN_SCORED_VOXELS, n_g
     assert abs(n_s - n_g) <= 1, (
-        "le lissage a change le support de plus d'un voxel : %d vs %d"
+        "the smoothing changed the support by more than one voxel: %d vs %d"
         % (n_s, n_g))
     assert abs(int(np.count_nonzero(np.linalg.norm(np.stack([x, y, z]), axis=0) > 0))
                - n_g) <= 1
@@ -841,34 +842,33 @@ def test_smoothed_goldens_are_a_coherence_check_not_a_regression(
     unsmoothed_mean = float(goldens["scalar"][mask].mean())
     ratio_golden = float(gs[mask].mean()) / unsmoothed_mean
     ratio_port = float(s[mask].mean()) / unsmoothed_mean
-    print("\n[coherence SMOOTHED] ratio lisse/non lisse : golden=%.4f port=%.4f ; "
-          "moyennes golden=%.6g port=%.6g non lisse=%.6g"
+    print("\n[coherence SMOOTHED] smoothed/unsmoothed ratio: golden=%.4f "
+          "port=%.4f ; means golden=%.6g port=%.6g unsmoothed=%.6g"
           % (ratio_golden, ratio_port, float(gs[mask].mean()),
              float(s[mask].mean()), unsmoothed_mean))
     for tag, r in (("golden", ratio_golden), ("port", ratio_port)):
         assert 0.05 < r < 5.0, (
-            "%s : rapport lisse/non lisse = %.4f, hors de la decade de "
-            "grandeur attendue -- l'ordre de grandeur a change"
-            % (tag, r))
+            "%s: smoothed/unsmoothed ratio = %.4f, outside the expected "
+            "decade of magnitude -- the order of magnitude changed" % (tag, r))
     assert 0.5 < float(s[mask].mean()) / float(gs[mask].mean()) < 2.0, (
-        "moyenne du scalaire lisse port=%.6g golden=%.6g : ordres de grandeur "
-        "differents" % (float(s[mask].mean()), float(gs[mask].mean())))
+        "smoothed scalar mean port=%.6g golden=%.6g: different orders of "
+        "magnitude" % (float(s[mask].mean()), float(gs[mask].mean())))
     assert 0.5 < float(s[mask].max()) / float(gs[mask].max()) < 2.0, (
-        "maximum du scalaire lisse port=%.6g golden=%.6g : ordres de grandeur "
-        "differents" % (float(s[mask].max()), float(gs[mask].max())))
+        "smoothed scalar max port=%.6g golden=%.6g: different orders of "
+        "magnitude" % (float(s[mask].max()), float(gs[mask].max())))
 
     # -- the smoothed VECTORS: this is where the Gauss-Seidel argument bites.
     #    Measured mean|cos| against VEC-R2-SMOOTHED: 0.9953 (against 0.9822 for
-    #    the unsmoothed pair) -- the port reproduces the *directions* of the
+    #    the unsmoothed pair) -- the computation reproduces the *directions* of the
     #    smoothed field well.  Asserted as a coherence floor, not as rtol.
     res = harness.absolute_cosine(np.stack([x, y, z]), gv, mask)
-    print("\n[coherence VEC] mean|cos| port vs golden lisse = %.6f "
+    print("\n[coherence VEC] mean|cos| port vs smoothed golden = %.6f "
           "(min=%.6f, p01=%.6f)"
           % (float(res.cos.mean()), float(res.cos.min()),
              float(np.percentile(res.cos, 1))))
     assert float(res.cos.mean()) > 0.95, (
-        "les vecteurs lisses du port ne decrivent pas la meme direction que le "
-        "golden lisse : mean|cos| = %.6f" % float(res.cos.mean()))
+        "the smoothed vectors do not describe the same directions as the "
+        "smoothed golden: mean|cos| = %.6f" % float(res.cos.mean()))
 
     # -- the smoothed vectors are still unit vectors, on the same support
     n = np.linalg.norm(np.stack([x, y, z]), axis=0)
@@ -887,12 +887,13 @@ def test_smoothed_goldens_are_a_coherence_check_not_a_regression(
         # derives from: the smoothing re-orients neighbours, it does not
         # replace the field by another one
         assert float(np.median(a)) > 0.5, (
-            "%s : correlation mediane avec le parent non lisse = %.4f"
+            "%s: median correlation with the unsmoothed parent = %.4f"
             % (tag, float(np.median(a))))
 
     # -- and the smoothed golden really is *different* from the unsmoothed
     #    one, which is why comparing smoothed-to-smoothed bit for bit is the
-    #    only thing the py2 could offer and is exactly what is not reproducible
+    #    only thing a bit-exact replay could offer, and is exactly what is not
+    #    reproducible
     assert not np.array_equal(gs, goldens["scalar"])
     assert not np.array_equal(gv, unsmoothed_golden)
 
@@ -901,7 +902,7 @@ def test_the_smoothed_comparison_would_be_meaningless(smoothed_field, goldens,
                                                        mask):
     """Quantify *how much* the smoothed golden moves between identical runs.
 
-    The port is deterministic here, so this measures the *port's* own spread as
+    The computation is deterministic here, so this measures its own spread as
     a lower bound proxy and, more to the point, shows that the smoothed scalar
     field is the component that is chaotic: a 1-voxel perturbation of a
     neighbour's direction changes a recomputed length by O(1), not by O(1e-5).
@@ -914,10 +915,10 @@ def test_the_smoothed_comparison_would_be_meaningless(smoothed_field, goldens,
     # rtol=1e-5 screen would have to swallow.
     assert d.size > 0
     pytest.skip(
-        "MESURE, pas une assertion : ecart median |Δ|=%.4g, p99=%.4g, "
-        "relatif median=%.4g, fraction dans rtol=1e-5 = %.4f. Un ecart de cet "
-        "ordre entre deux executions identiques du py2 etant mesure comme "
-        "normal, une comparaison stricte ici n'aurait pas de sens."
+        "MEASUREMENT, not an assertion: median gap |Δ|=%.4g, p99=%.4g, "
+        "relative median=%.4g, fraction within rtol=1e-5 = %.4f. A gap of that "
+        "order between two identical runs having been measured as normal, a "
+        "strict comparison here would have no meaning."
         % (float(np.median(d)), float(np.percentile(d, 99)), float(np.median(rel)),
            float((rel < SCALAR_RTOL).mean()))
     )
@@ -930,56 +931,56 @@ def test_the_smoothed_comparison_would_be_meaningless(smoothed_field, goldens,
 
 @pytest.mark.xfail(
     strict=True,
-    reason="Trap A : la demi-corde est discontinue a 1 ulp de la direction "
-           "(stepsize = 0.9999999999999999 -> int(p) reste sur le voxel "
-           "courant, la marche fait une etape de plus). Mesure : sur un voxel "
-           "de bord aligne sur un axe, deux LAPACK differant de 1 ulp donnent "
-           "d = 0.5 ou d = 1.5. radius='min'/'max' en rank=0/1 n'est donc pas "
-           "comparable au golden. Combinaison volontairement presente, jamais "
-           "masquee en vert.")
-@pytest.mark.parametrize("rank,radius", [(0, "min"), (0, "length"),
-                                         (1, "max"), (1, "length")])
+    reason="Trap A: the half-chord is discontinuous at 1 ulp of the direction "
+           "(stepsize = 0.9999999999999999 -> int(p) stays on the current "
+           "voxel, so the march takes one extra step). Measured: on an edge "
+           "voxel aligned with an axis, two LAPACKs differing by 1 ulp give "
+           "d = 0.5 or d = 1.5. A scalar taken at rank 0 or rank 1 is measured "
+           "along another eigenvector altogether, so it is not comparable with "
+           "the rank-2 golden either. Combination deliberately present, never "
+           "hidden as green.")
+@pytest.mark.parametrize("rank,mode", [(0, "length"), (0, "average"),
+                                       (1, "length"), (1, "average")])
 def test_ulpsensitive_combinations_are_not_comparable(local_orientation_field,
-                                                     padded_image, goldens,
-                                                     mask, rank, radius):
+                                                     golden_image, goldens,
+                                                     mask, rank, mode):
     """These four combinations are expected NOT to reproduce the golden.
+
+    ``mode`` accepts only ``'length'`` and ``'average'``, so the four ulp-
+    sensitive combinations are the two ranks that are not ``rank=2`` -- once
+    each with each of the two scalars.  The goldens carry ``rank=2`` and
+    ``mode='length'``; every other cell of the grid is a different quantity.
 
     ``strict=True``: if one of them ever *did* agree, the test would report an
     XPASS, i.e. "the trap is gone, retire this marker consciously".  That is
     the desired behaviour -- the marker must not outlive its reason.
     """
     x, y, z, s = _port_field(local_orientation_field, golden_image,
-                             rank=rank, radius=radius, smooth=False)
+                             rank=rank, mode=mode, smooth=False)
     sc = harness.compare_scalars(s, goldens["scalar"], mask,
                                  rtol=SCALAR_RTOL,
                                  atol_fraction=SCALAR_ATOL_FRACTION)
     assert sc.ok, (
-        "rank=%d radius=%r : n_bad=%d max|Δ|=%.6g -- combinaison ulp-sensible"
-        % (rank, radius, sc.n_bad, sc.max_abs))
+        "rank=%d mode=%r: n_bad=%d max|Δ|=%.6g -- ulp-sensitive combination"
+        % (rank, mode, sc.n_bad, sc.max_abs))
 
 
 def test_average_radius_runs_and_stays_finite(local_orientation_field,
                                                golden_image, padded_image,
                                                mask):
-    """``radius='average'`` (Altendorf) is *not* ulp-sensitive the way min/max are.
+    """``mode='average'`` (Altendorf) is *not* ulp-sensitive the way 'length' is.
 
     Its window slides with ``while d == 0: midpoint += 1`` and has **no bound**:
     as soon as every half-chord of a voxel is zero, the index walks past the end
-    of the sorted list.  The py2 raised ``IndexError``; the port is expected to
-    stay finite on this volume, so the mode is exercised as a plain behavioural
-    test and the hazard is documented rather than xfailed.
-
-    It was originally marked ``xfail(strict=True)`` on the assumption that the
-    mode would not reproduce the golden; it does run, so that marker was wrong
-    and has been replaced by this test (a strict xfail would have reported a
-    misleading XPASS).
+    of the sorted list.  The walk is bounded here, so the mode is exercised as a
+    plain behavioural test and the hazard is documented rather than xfailed.
     """
     x, y, z, s = _port_field(local_orientation_field, golden_image,
-                             rank=2, radius="average", smooth=False)
+                             rank=2, mode="average", smooth=False)
     assert np.isfinite(s).all()
     assert np.all(s[~mask] == 0.0)
     nz = s[mask] > 0
-    assert nz.any(), "aucun voxel n'a de rayon moyen"
+    assert nz.any(), "not a single voxel carries an average radius"
     # it is a radius, hence bounded by the extent of the object, unlike 'length'
     assert float(s[mask].max()) <= float(padded_image.shape[0])
 
@@ -992,11 +993,10 @@ def test_average_radius_runs_and_stays_finite(local_orientation_field,
 def test_the_input_image_is_never_mutated(local_orientation_field, golden_image,
                                           padded_image):
     before = padded_image.copy()
-    _port_field(local_orientation_field, golden_image, smooth=True,
-                smooth_radius_mode="length")
+    _port_field(local_orientation_field, golden_image, smooth=True)
     assert np.array_equal(padded_image, before), (
-        "local_orientation_field a modifie l'image d'entree en place "
-        "(docs/API.md §2 : `img` n'est jamais modifié)")
+        "local_orientation_field modified the input image in place "
+        "(docs/API.md §2: `img` is never modified)")
     assert padded_image.dtype == np.uint8
     assert padded_image.flags["C_CONTIGUOUS"]
 
@@ -1016,13 +1016,13 @@ def test_the_four_outputs_have_the_contracted_shape_and_dtype(
     pmask = padded_image > 0
     for want in (None, np.float32, np.float64):
         if want is None:
-            out = local_orientation_field(padded_image, rank=2, radius="length",
+            out = local_orientation_field(padded_image, rank=2, mode="length",
                                           n_dir=2, smooth=False)
         else:
             if not _accepts_dtype(local_orientation_field):
                 continue
             out = local_orientation_field(padded_image, rank=2,
-                                          radius="length", n_dir=2,
+                                          mode="length", n_dir=2,
                                           smooth=False, dtype=want)
         assert len(out) == 4
         for name, arr in zip(("x", "y", "z", "scalars"), out):
@@ -1034,13 +1034,13 @@ def test_the_four_outputs_have_the_contracted_shape_and_dtype(
                     "dtype=%s demande, %s recu pour '%s'"
                     % (want, arr.dtype, name))
             assert arr.dtype.kind == "f", (
-                "%s : dtype flottant attendu, recu %s" % (name, arr.dtype))
+                "%s: a float dtype was expected, got %s" % (name, arr.dtype))
         # unit vectors on the object, exactly zero on the background
         n = np.linalg.norm(np.stack(out[:3]).astype(np.float64), axis=0)
         assert np.all(n[~pmask] == 0.0)
         nz = n[pmask] > 0
         assert float(np.abs(n[pmask][nz] - 1.0).max()) < 1e-6, (
-            "les vecteurs doivent rester unitaires (dtype=%s)" % (want,))
+            "the vectors must stay unit vectors (dtype=%s)" % (want,))
 
 
 def test_a_restrictive_coordinate_list_leaves_the_other_voxels_at_zero(
@@ -1049,12 +1049,12 @@ def test_a_restrictive_coordinate_list_leaves_the_other_voxels_at_zero(
     pmask = padded_image > 0
     coords = np.argwhere(pmask)[::997]
     x, y, z, s = local_orientation_field(
-        padded_image, coords, rank=2, radius="length", n_dir=2, smooth=False)
+        padded_image, coords, rank=2, mode="length", n_dir=2, smooth=False)
     touched = np.zeros(pmask.shape, dtype=bool)
     touched[coords[:, 0], coords[:, 1], coords[:, 2]] = True
     for name, arr in zip(("x", "y", "z", "scalars"), (x, y, z, s)):
         assert np.all(arr[~touched] == 0.0), (
-            "%s : des voxels absents de list_of_coords ont recu une valeur" % name)
+            "%s: voxels absent from list_of_coords received a value" % name)
     assert int(touched.sum()) == int(coords.shape[0])
 
 
@@ -1067,15 +1067,15 @@ def test_restricting_the_coordinates_gives_the_same_values_as_the_full_run(
     value of a voxel depends only on the image and on that voxel.
     """
     coords = np.argwhere(padded_image > 0)[::4001]
-    full = local_orientation_field(padded_image, rank=2, radius="length",
+    full = local_orientation_field(padded_image, rank=2, mode="length",
                                    n_dir=2, smooth=False, parallel=True)
     part = local_orientation_field(padded_image, coords, rank=2,
-                                   radius="length", n_dir=2, smooth=False,
+                                   mode="length", n_dir=2, smooth=False,
                                    parallel=True)
     i, j, k = coords[:, 0], coords[:, 1], coords[:, 2]
     for name, a, b in zip(("x", "y", "z", "scalars"), full, part):
         assert np.array_equal(a[i, j, k], b[i, j, k]), (
-            "%s : la sous-selection ne redonne pas les memes bits" % name)
+            "%s: the restricted run does not give back the same bits" % name)
 
 
 # --------------------------------------------------------------------------
@@ -1089,7 +1089,7 @@ def test_the_oracle_detects_a_known_scalar_drift(goldens, mask, factor):
 
     Run on the **real** goldens, the real mask and the real strict comparison.
     The reference side is the golden against *itself* scaled by ``factor``, so
-    the measurement is not polluted by the port's own divergence: what is being
+    the measurement is not polluted by the divergence itself: what is being
     calibrated is the sensitivity of the screen itself.
 
     Measured gaps (rtol = 1e-5, atol = 5.599e-05, n_nonzero = 78721):
@@ -1104,12 +1104,12 @@ def test_the_oracle_detects_a_known_scalar_drift(goldens, mask, factor):
     cmp_ = harness.compare_scalars(g * factor, g, mask, rtol=SCALAR_RTOL,
                                    atol_fraction=SCALAR_ATOL_FRACTION)
     assert not cmp_.ok, (
-        "un facteur %g doit etre detecte : n_bad=%d max_rel=%.4g"
+        "a factor %g must be detected: n_bad=%d max_rel=%.4g"
         % (factor, cmp_.n_bad, cmp_.max_rel))
     assert cmp_.n_nonzero_expected == GOLDEN_SCORED_VOXELS
     assert cmp_.n_bad > 0.99 * cmp_.n_nonzero_expected, (
-        "seuls les voxels de petit golden peuvent echapper a atol : "
-        "n_bad=%d sur %d" % (cmp_.n_bad, cmp_.n_nonzero_expected))
+        "only voxels with a small golden value can escape atol: "
+        "n_bad=%d out of %d" % (cmp_.n_bad, cmp_.n_nonzero_expected))
     assert cmp_.max_rel == pytest.approx(abs(factor - 1.0), rel=1e-3)
     # the absolute gap grows with the factor, as it must
     assert cmp_.max_abs == pytest.approx(
@@ -1119,9 +1119,10 @@ def test_the_oracle_detects_a_known_scalar_drift(goldens, mask, factor):
 @pytest.mark.parametrize("factor", [1.001, 1.0001])
 def test_injecting_a_drift_into_the_port_field_cannot_reduce_the_verdict(
         strict_field, goldens, mask, factor):
-    """The same drift, injected on the port side, can only make things worse.
+    """The same drift, injected on the computed side, can only make it worse.
 
-    The port already diverges from the golden, so ``max_rel`` here is dominated
+    The computation already diverges from the golden, so ``max_rel`` here is
+    dominated
     by that divergence and must *not* be asserted to equal the factor.  What is
     asserted is the property that matters for the oracle: adding a known drift
     never reduces the number of failing voxels.  A harness that could go green
@@ -1140,7 +1141,7 @@ def test_injecting_a_drift_into_the_port_field_cannot_reduce_the_verdict(
                                    rtol=SCALAR_RTOL,
                                    atol_fraction=SCALAR_ATOL_FRACTION)
     assert after.n_bad > before.n_bad, (
-        "injecter un facteur %g a *reduit* le nombre de voxels en echec : "
+        "injecting a factor %g *reduced* the number of failing voxels: "
         "%d -> %d" % (factor, before.n_bad, after.n_bad))
     assert not after.ok
 
@@ -1163,31 +1164,32 @@ def test_a_known_vector_rotation_is_detected_on_the_real_golden(
     cmp_ = harness.compare_vectors(rot, goldens["vector"], mask,
                                    min_cos=MIN_COS)
     assert not cmp_.ok, (
-        "une rotation de 5 deg doit etre vue : min|cos|=%.9f n_bad=%d"
+        "a 5 deg rotation must be seen: min|cos|=%.9f n_bad=%d"
         % (cmp_.min_cos, cmp_.n_bad))
     assert cmp_.n_bad > 0
     assert cmp_.min_cos < MIN_COS
     # The cosine screen *measures* agreement, it does not verdict it: with
     # min_cos=0.0 the verdict is green by construction, but min_cos still
-    # reports the true worst agreement.  The state of the port on that number
+    # reports the true worst agreement.  The state of that number
     # is what test_the_oracle_is_red_on_the_current_port_and_says_by_how_much
     # reports.
     clean = harness.compare_vectors((x, y, z), goldens["vector"], mask,
                                     min_cos=0.0)
     assert clean.ok and 0.0 <= clean.min_cos <= 1.0
     assert clean.mean_cos > cmp_.mean_cos, (
-        "une rotation doit baisser la correlation moyenne : %.9f -> %.9f"
+        "a rotation must lower the mean correlation: %.9f -> %.9f"
         % (clean.mean_cos, cmp_.mean_cos))
 
 
 def test_the_oracle_is_red_on_the_current_port_and_says_by_how_much(
         strict_field, goldens, mask):
-    """The state of the port against the strict reference, stated as a fact.
+    """The state of the computation against the strict reference, as a fact.
 
     This test is **expected to be red** until the fidelity gap is closed.  It
     exists so that the size of the gap is printed on every run instead of being
-    rediscovered by hand, and so that whoever fixes the port sees the number go
-    down.  It asserts only the *bounds* that must hold whatever the port does.
+    rediscovered by hand, and so that the number is seen to go down when the
+    divergence shrinks.  It asserts only the *bounds* that must hold whatever the
+    computation returns.
     """
     x, y, z, s = strict_field
     sc = harness.compare_scalars(s, goldens["scalar"], mask,
@@ -1195,13 +1197,13 @@ def test_the_oracle_is_red_on_the_current_port_and_says_by_how_much(
                                  atol_fraction=SCALAR_ATOL_FRACTION)
     vc = harness.compare_vectors((x, y, z), goldens["vector"], mask,
                                  min_cos=MIN_COS)
-    print("\n[ETAT PORT vs GOLDEN STRICT] "
-          "scalaire n_bad=%d/%d max|Δ|=%.6g | vecteur mean|cos|=%.6f "
+    print("\n[STATE vs STRICT GOLDEN] "
+          "scalar n_bad=%d/%d max|Δ|=%.6g | vector mean|cos|=%.6f "
           "p01=%.6f n_bad=%d"
           % (sc.n_bad, sc.n, sc.max_abs, vc.mean_cos, vc.p01_cos, vc.n_bad))
     # the screen is wired and produces finite, sensible numbers whatever the
-    # port returns: if it ever produced NaN or an empty set, that would be a
-    # harness bug rather than a port one
+    # computation returns: if it ever produced NaN or an empty set, that would
+    # be a harness bug rather than an algorithmic one
     assert sc.n == GOLDEN_OBJECT_VOXELS
     assert vc.n == GOLDEN_SCORED_VOXELS
     assert np.isfinite(sc.max_abs) and np.isfinite(vc.mean_cos)
@@ -1209,7 +1211,7 @@ def test_the_oracle_is_red_on_the_current_port_and_says_by_how_much(
 
 
 def _accepts_dtype(lof):
-    """Does the port expose a ``dtype`` argument?  Probed, never assumed."""
+    """Does the module expose a ``dtype`` argument?  Probed, never assumed."""
     import inspect
 
     return "dtype" in inspect.signature(lof).parameters
@@ -1232,23 +1234,24 @@ def test_float32_and_float64_both_run_and_return_the_requested_dtype(
     """
     lof = local_orientation_field
     if not _accepts_dtype(lof):
-        pytest.skip("le port n'expose pas encore de parametre `dtype` : "
-                    "signature %r" % (inspect_sig(lof),))
+        pytest.skip("`dtype` is not exposed as a parameter: signature %r"
+                    % (inspect_sig(lof),))
     pmask = padded_image > 0
     for want in (np.float32, np.float64):
-        out = lof(padded_image, rank=2, radius="length", n_dir=2, smooth=False,
+        out = lof(padded_image, rank=2, mode="length", n_dir=2, smooth=False,
                   dtype=want)
         assert len(out) == 4
         for name, arr in zip(("x", "y", "z", "scalars"), out):
             assert arr.dtype == np.dtype(want), (
-                "dtype=%s demande, %s recu pour '%s'" % (want, arr.dtype, name))
+                "dtype=%s requested, %s returned for '%s'"
+                % (want, arr.dtype, name))
             assert arr.shape == padded_image.shape, name
             assert np.isfinite(arr).all(), name
         n = np.linalg.norm(np.stack(out[:3]).astype(np.float64), axis=0)
         assert np.all(n[~pmask] == 0.0)
         nz = n[pmask] > 0
         assert float(np.abs(n[pmask][nz] - 1.0).max()) < 1e-6, (
-            "les vecteurs doivent rester unitaires en %s" % np.dtype(want))
+            "the vectors must stay unit vectors in %s" % np.dtype(want))
 
 
 def inspect_sig(lof):
@@ -1272,18 +1275,18 @@ def test_float32_quantisation_is_inside_the_scalar_tolerance(
     """
     lof = local_orientation_field
     if not _accepts_dtype(lof):
-        pytest.skip("le port n'expose pas encore de parametre `dtype`")
+        pytest.skip("`dtype` is not exposed as a parameter")
     m = mask & (goldens["scalar"] > 0)
-    s64 = _crop(lof(padded_image, rank=2, radius="length", n_dir=2,
+    s64 = _crop(lof(padded_image, rank=2, mode="length", n_dir=2,
                     smooth=False, dtype=np.float64)[3])
-    s32 = _crop(lof(padded_image, rank=2, radius="length", n_dir=2,
+    s32 = _crop(lof(padded_image, rank=2, mode="length", n_dir=2,
                     smooth=False, dtype=np.float32)[3])
     d = np.abs(s64[m].astype(np.float64) - s32[m].astype(np.float64))
     rel = d / np.maximum(np.abs(s64[m]), 1e-300)
-    print("\n[float32] quantisation de stockage vs float64 : max|Δ|=%.4g, "
-          "relatif max=%.4g, median=%.4g (rtol=1e-5, marge=%.1f decades)"
+    print("\n[float32] storage quantisation vs float64: max|Δ|=%.4g, "
+          "relative max=%.4g, median=%.4g (rtol=1e-5, margin=%.1f decades)"
           % (float(d.max()), float(rel.max()), float(np.median(rel)),
              np.log10(SCALAR_RTOL / max(float(rel.max()), 1e-300))))
     assert float(rel.max()) < SCALAR_RTOL, (
-        "le passage en float32 doit rester sous rtol=1e-5 ; relatif max = %.4g"
+        "switching to float32 must stay below rtol=1e-5; relative max = %.4g"
         % float(rel.max()))

@@ -1,12 +1,12 @@
-"""pymiam -- analyse d'images de milieu poreux.
+"""pymiam -- analysis of porous medium images.
 
-Agregation des sous-modules. Chaque `import *` est sous garde-faux : une
-dependance optionnelle absente (cupy, vtk, mayavi, SimpleITK, tvtk, PIL...)
-ne doit pas empecher le reste du package de s'importer. Les dependances
-optionnelles sont importees a l'interieur des fonctions qui les utilisent
-(cf. `pymiam.analysis._import_cupy`, `pymiam.io`, `pymiam.filters`), donc ce
-garde-faux ne masque que les erreurs d'import reelles, et emet un
-`RuntimeWarning` explicite.
+Aggregation of the submodules. Each `import *` is guarded: a
+missing optional dependency (cupy, vtk, mayavi, SimpleITK, tvtk,
+PIL...) must not prevent the rest of the package from importing.
+The optional dependencies are imported inside the functions that
+use them (see `pymiam.analysis._import_cupy`, `pymiam.io`,
+`pymiam.filters`), so this guard only masks real import errors, and
+emits an explicit `RuntimeWarning`.
 """
 import importlib
 import warnings
@@ -16,16 +16,16 @@ _SUBMODULES = ("io", "filters", "vizu", "utils", "analysis")
 for _name in _SUBMODULES:
     try:
         _module = importlib.import_module("pymiam." + _name)
-    except ImportError as _exc:  # pragma: no cover - depend de l'environnement
+    except ImportError as _exc:  # pragma: no cover - depends on the environment
         warnings.warn(
-            "pymiam.%s n'a pas pu etre importe (%s) ; ses fonctions ne sont "
-            "pas disponibles dans pymiam." % (_name, _exc),
+            "pymiam.%s could not be imported (%s); its functions are "
+            "not available in pymiam." % (_name, _exc),
             RuntimeWarning,
             stacklevel=2,
         )
         continue
 
-    # Reproduit la semantique de `from pymiam.<nom> import *`.
+    # Reproduces the semantics of `from pymiam.<name> import *`.
     if hasattr(_module, "__all__"):
         _exported = list(_module.__all__)
     else:
