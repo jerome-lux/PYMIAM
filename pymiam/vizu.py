@@ -343,15 +343,17 @@ def view_vector_field(
         cmap = colormap
     elif coloring == "direction":
         # Single hemisphere mapping: fold vectors into the upper
-        # hemisphere (z >= 0), then encode the azimuth in [0, 1) for
-        # a cyclic colour wheel.  Antipodal directions map to the same
-        # colour.
+        # hemisphere (z >= 0). Use RGB mapping from normalized vector
+        # components for continuous color transitions. Antipodal directions
+        # map to the same colour.
         dirs = vectors / mags_safe[:, np.newaxis]
         dirs[dirs[:, 2] < 0] *= -1
-        azimuth = np.arctan2(dirs[:, 1], dirs[:, 0])
-        grid.point_data["direction"] = (azimuth + np.pi) / (2 * np.pi)
-        color_array = "direction"
-        cmap = "hsv"
+        # Map normalized directions to RGB for continuous color space
+        # (dirs + 1) / 2 maps [-1, 1] to [0, 1]
+        rgb = (dirs + 1) / 2
+        grid.point_data["direction_rgb"] = rgb
+        color_array = "direction_rgb"
+        cmap = None  # Use RGB directly, no colormap
     else:
         raise ValueError(
             "unknown coloring {!r} " "(expected: 'auto', 'scalar', 'direction', 'magnitude')".format(coloring)
@@ -616,10 +618,12 @@ def view_field(
     elif coloring == "direction":
         dirs = vectors / mags_safe[:, np.newaxis]
         dirs[dirs[:, 2] < 0] *= -1
-        azimuth = np.arctan2(dirs[:, 1], dirs[:, 0])
-        grid.point_data["direction"] = (azimuth + np.pi) / (2 * np.pi)
-        color_array = "direction"
-        v_cmap = "hsv"
+        # Map normalized directions to RGB for continuous color space
+        # (dirs + 1) / 2 maps [-1, 1] to [0, 1]
+        rgb = (dirs + 1) / 2
+        grid.point_data["direction_rgb"] = rgb
+        color_array = "direction_rgb"
+        v_cmap = None  # Use RGB directly, no colormap
     else:
         raise ValueError(
             "unknown coloring {!r} " "(expected: 'auto', 'scalar', 'direction', 'magnitude')".format(coloring)
@@ -702,13 +706,13 @@ def view_field(
             directions = points / np.linalg.norm(points, axis=1)[:, np.newaxis]
             dirs = directions.copy()
             dirs[dirs[:, 2] < 0] *= -1
-            azimuth = np.arctan2(dirs[:, 1], dirs[:, 0])
-            sphere_direction = (azimuth + np.pi) / (2 * np.pi)
-            sphere.point_data["direction"] = sphere_direction
+            # Map to RGB for continuous color
+            rgb = (dirs + 1) / 2
+            sphere.point_data["direction_rgb"] = rgb
 
-             # Position sphere to the right of the data
+            # Position sphere to the right of the data
             sphere.translate((nx * 1.5, 0, 0), inplace=True)
-            plotter.add_mesh(sphere, scalars="direction", cmap="hsv", show_scalar_bar=False)
+            plotter.add_mesh(sphere, scalars="direction_rgb", show_scalar_bar=False)
 
     elif representation == "line":
         # Use glyph with Line geometry for consistency with arrow mode
