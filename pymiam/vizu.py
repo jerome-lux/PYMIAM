@@ -355,6 +355,206 @@ def view_vector_field(x, y, z, scalar=None, representation='arrow',
     plotter.show()
 
 
+# -- combined scalar + vector visualization ----------------------------------
+
+def view_field(data, x, y, z, mode='iso', scalar=None,
+               representation='arrow', coloring='auto',
+               scale_factor=1.0, low_t=1, high_t=None,
+               colormap='gray', vector_colormap='viridis'):
+    """Overlay a 3-D vector field onto a 3-D scalar field.
+
+    Combines the rendering of *view_scalar_field* and
+    *view_vector_field* into a single PyVista scene: the scalar field
+    is rendered first (background) and the vector field is drawn on
+    top (foreground).
+
+    Parameters
+    ----------
+    data : ndarray
+        3-D ``(nx, ny, nz)`` scalar field defining the object
+        structure (same convention as *x*, *y*, *z*).
+    x, y, z : ndarray
+        3-D vector-component arrays (see *view_vector_field*).
+    mode : str, optional
+        Scalar rendering mode -- same options as
+        *view_scalar_field* (``'plane'``, ``'volume'``, ``'cube'``,
+        ``'cube2'``, ``'iso'``).  Default ``'iso'`` which draws an
+        isosurface that is transparent enough to show vectors behind it.
+    scalar : ndarray or None, optional
+        Optional per-point scale for the vectors (same semantics as
+        *view_vector_field*).
+    representation : {'arrow', 'line'}, optional
+        Vector representation (see *view_vector_field*).
+    coloring : {'auto', 'scalar', 'direction', 'magnitude'}, optional
+        Vector colouring mode (see *view_vector_field*).
+    scale_factor : float, optional
+        Glyph / line scale.
+    low_t, high_t : float or None, optional
+        Threshold / iso-level for the scalar field (see
+        *view_scalar_field*).
+    colormap : str, optional
+        Colormap for the scalar field (default ``'gray'``).
+    vector_colormap : str, optional
+        Colormap for ``'scalar'`` / ``'magnitude'`` vector colouring
+        (default ``'viridis'``).  Ignored for ``'direction'`` colouring,
+        which uses ``'hsv'``.
+
+    Notes
+    -----
+    Requires the optional dependency *pyvista* (provided by the ``vizu``
+    extras).
+    """
+    import pyvista as pv
+
+    data = np.asarray(data)
+    x = np.asarray(x)
+    y = np.asarray(y)
+    z = np.asarray(z)
+
+    if x.shape != y.shape or x.shape != z.shape:
+        raise ValueError("x, y, z must have the same shape")
+    if x.shape != data.shape:
+        raise ValueError("data must have the same shape as x, y, z")
+    if x.ndim != 3:
+        raise ValueError(
+            "data and x, y, z must be 3-D arrays "
+            "(got {} dimensions)".format(x.ndim))
+
+    nx, ny, nz = x.shape
+    n_pts = nx * ny * nz
+
+    # -- shared grid -----------------------------------------------------
+    grid = pv.ImageData(dimensions=(nx, ny, nz))
+    grid.point_data['scalars'] = data.ravel(order='F')
+
+    # -- vector data -----------------------------------------------------
+    vectors = np.stack([
+        x.ravel(order='F'),
+        y.ravel(order='F'),
+        z.ravel(order='F'),
+    ], axis=1).astype(np.float64)
+
+    if scalar is not None:
+        scalar_flat = np.asarray(scalar).ravel(order='F').astype(np.float64)
+        if scalar_flat.shape != (n_pts,):
+            raise ValueError(
+                "scalar must have the same shape as x, y, z")
+        vectors = vectors * scalar_flat[:, np.newaxis]
+        grid.point_data['vec_scalars'] = scalar_flat
+
+    grid.point_data['vectors'] = vectors
+
+    mags = np.linalg.norm(vectors, axis=1)
+    mags_safe = np.where(mags == 0, 1e-10, mags)
+    grid.point_data['magnitudes'] = mags_safe
+
+    # -- resolve vector coloring ----------------------------------------
+    if coloring == 'auto':
+        coloring = 'scalar' if scalar is not None else 'direction'
+
+    if coloring == 'scalar':
+        if scalar is None:
+            raise ValueError(
+                "coloring='scalar' requires a non-None scalar field")
+        color_array = 'vec_scalars'
+        v_cmap = vector_colormap
+    elif coloring == 'magnitude':
+        color_array = 'magnitudes'
+        v_cmap = vector_colormap
+    elif coloring == 'direction':
+        dirs = vectors / mags_safe[:, np.newaxis]
+        dirs[dirs[:, 2] < 0] *= -1
+        azimuth = np.arctan2(dirs[:, 1], dirs[:, 0])
+        grid.point_data['direction'] = (azimuth + np.pi) / (2 * np.pi)
+        color_array = 'direction'
+        v_cmap = 'hsv'
+    else:
+        raise ValueError(
+            "unknown coloring {!r} "
+            "(expected: 'auto', 'scalar', 'direction', 'magnitude')"
+            .format(coloring))
+
+    # -- colormap alias --------------------------------------------------
+    cmap = 'gray' if colormap == 'black-white' else colormap
+    vmin, vmax = float(data.min()), float(data.max())
+
+    plotter = pv.Plotter()
+    plotter.add_bounding_box(color='black')
+
+    # -- scalar background (same logic as view_scalar_field) -------------
+    if mode == 'plane':
+        for axis in ('x', 'y', 'z'):
+            sl = grid.slice(normal=axis)
+            plotter.add_mesh(sl, cmap=cmap, clim=(vmin, vmax),
+                             opacity=0.6)
+
+    elif mode == 'volume':
+        plotter.add_volume(grid, cmap=cmap,
+                           opacity=[0.0, 0.1, 0.3, 0.5])
+
+    elif mode == 'cube':
+        t = grid.threshold(low_t)
+        cubes = t.glyph(geom=pv.Cube(), orient=False, scale=False,
+                        factor=0.9)
+        plotter.add_mesh(cubes, cmap=cmap, clim=(vmin, vmax),
+                         opacity=0.5)
+
+    elif mode == 'cube2':
+        import scipy.ndimage as nd
+        binary = data > 0
+        interior = nd.binary_erosion(binary)
+        surface = binary & ~interior
+        mask = np.where(surface, data, 0)
+        g2 = pv.ImageData(dimensions=data.shape)
+        g2.point_data['scalars'] = mask.ravel(order='F')
+        t = g2.threshold(low_t)
+        cubes = t.glyph(geom=pv.Cube(), orient=False, scale=False,
+                        factor=0.9)
+        plotter.add_mesh(cubes, cmap=cmap, clim=(vmin, vmax),
+                         opacity=0.5)
+
+    elif mode == 'iso':
+        level = (float(data.max()) / 2.0
+                 if high_t is None else float(high_t))
+        iso = grid.contour([level])
+        plotter.add_mesh(iso, cmap=cmap, clim=(vmin, vmax),
+                         opacity=0.4)
+
+    else:
+        raise ValueError(
+            "unknown mode {!r} "
+            "(expected: 'plane', 'volume', 'cube', 'cube2', 'iso')"
+            .format(mode))
+
+    # -- vector foreground (same logic as view_vector_field) -----------
+    if representation == 'arrow':
+        glyph = grid.glyph(orient='vectors', scale='magnitudes',
+                           factor=scale_factor, geom=pv.Arrow())
+        plotter.add_mesh(glyph, scalars=color_array, cmap=v_cmap)
+
+    elif representation == 'line':
+        pts = grid.points
+        ends = pts + vectors * scale_factor
+        all_pts = np.vstack([pts, ends])
+        n = len(pts)
+        conn = np.empty((n, 3), dtype=np.int64)
+        conn[:, 0] = 2
+        conn[:, 1] = np.arange(n)
+        conn[:, 2] = np.arange(n, 2 * n)
+        line_pd = pv.PolyData(all_pts, conn.ravel())
+        line_pd.cell_data[color_array] = grid.point_data[color_array]
+        plotter.add_mesh(line_pd, scalars=color_array, cmap=v_cmap,
+                         render_lines_as_tubes=True, line_width=2)
+
+    else:
+        raise ValueError(
+            "unknown representation {!r} "
+            "(expected: 'arrow' or 'line')"
+            .format(representation))
+
+    plotter.show()
+
+
 class ImageSliceViewer3D:
     """
     ImageSliceViewer3D is for viewing volumetric image slices in jupyter or
