@@ -130,11 +130,19 @@ def view_scalar_field(data, mode='plane', low_t=1, high_t=None,
                              clim=(vmin, vmax))
 
     elif mode == 'cube':
-        t = grid.threshold(low_t)
-        cubes = t.glyph(geom=pv.Cube(), orient=False, scale=False,
-                        factor=0.9)
-        plotter.add_mesh(cubes, cmap=cmap,
-                         clim=(vmin, vmax))
+        # Manual filtering: threshold filter is broken in PyVista 0.49
+        scalars_flat = data.ravel(order='F')
+        mask = scalars_flat >= low_t
+        if np.any(mask):
+            pts = grid.points[mask]
+            scalars_sel = scalars_flat[mask]
+            pd = pv.PolyData(pts)
+            pd.point_data['scalars'] = scalars_sel
+            cubes = pd.glyph(geom=pv.Cube(), orient=False, scale=False,
+                             factor=0.9)
+            plotter.add_mesh(cubes, cmap=cmap, clim=(vmin, vmax))
+        else:
+            print("Warning: no voxels above low_t; nothing to draw.")
 
     elif mode == 'cube2':
         import scipy.ndimage as nd
@@ -145,14 +153,21 @@ def view_scalar_field(data, mode='plane', low_t=1, high_t=None,
         binary = data > 0
         interior = nd.binary_erosion(binary)
         surface = binary & ~interior
-        mask = np.where(surface, data, 0)
-        g2 = pv.ImageData(dimensions=data.shape)
-        g2.point_data['scalars'] = mask.ravel(order='F')
-        t = g2.threshold(low_t)
-        cubes = t.glyph(geom=pv.Cube(), orient=False, scale=False,
-                        factor=0.9)
-        plotter.add_mesh(cubes, cmap=cmap,
-                         clim=(vmin, vmax))
+        # Manual filtering instead of broken threshold filter
+        scalars_flat = data.ravel(order='F')
+        surface_flat = surface.ravel(order='F')
+        # Keep surface voxels that are also above low_t
+        mask = surface_flat & (scalars_flat >= low_t)
+        if np.any(mask):
+            pts = grid.points[mask]
+            scalars_sel = np.where(surface_flat[mask], scalars_flat[mask], 0)
+            pd = pv.PolyData(pts)
+            pd.point_data['scalars'] = scalars_sel
+            cubes = pd.glyph(geom=pv.Cube(), orient=False, scale=False,
+                             factor=0.9)
+            plotter.add_mesh(cubes, cmap=cmap, clim=(vmin, vmax))
+        else:
+            print("Warning: no surface voxels above low_t; nothing to draw.")
 
     elif mode == 'iso':
         level = float(data.max()) / 2.0 if high_t is None else float(high_t)
@@ -528,25 +543,41 @@ def view_field(data, x, y, z, mode='iso', scalar=None,
                            opacity=[0.0, 0.1, 0.3, 0.5])
 
     elif mode == 'cube':
-        t = grid.threshold(low_t)
-        cubes = t.glyph(geom=pv.Cube(), orient=False, scale=False,
-                        factor=0.9)
-        plotter.add_mesh(cubes, cmap=cmap, clim=(vmin, vmax),
-                         opacity=0.5)
+        # Manual filtering: threshold filter is broken in PyVista 0.49
+        scalars_flat = data.ravel(order='F')
+        mask = scalars_flat >= low_t
+        if np.any(mask):
+            pts = grid.points[mask]
+            scalars_sel = scalars_flat[mask]
+            pd = pv.PolyData(pts)
+            pd.point_data['scalars'] = scalars_sel
+            cubes = pd.glyph(geom=pv.Cube(), orient=False, scale=False,
+                             factor=0.9)
+            plotter.add_mesh(cubes, cmap=cmap, clim=(vmin, vmax),
+                             opacity=0.5)
+        else:
+            print("Warning: no voxels above low_t; nothing to draw.")
 
     elif mode == 'cube2':
         import scipy.ndimage as nd
         binary = data > 0
         interior = nd.binary_erosion(binary)
         surface = binary & ~interior
-        mask = np.where(surface, data, 0)
-        g2 = pv.ImageData(dimensions=data.shape)
-        g2.point_data['scalars'] = mask.ravel(order='F')
-        t = g2.threshold(low_t)
-        cubes = t.glyph(geom=pv.Cube(), orient=False, scale=False,
-                        factor=0.9)
-        plotter.add_mesh(cubes, cmap=cmap, clim=(vmin, vmax),
-                         opacity=0.5)
+        # Manual filtering instead of broken threshold filter
+        scalars_flat = data.ravel(order='F')
+        surface_flat = surface.ravel(order='F')
+        mask = surface_flat & (scalars_flat >= low_t)
+        if np.any(mask):
+            pts = grid.points[mask]
+            scalars_sel = np.where(surface_flat[mask], scalars_flat[mask], 0)
+            pd = pv.PolyData(pts)
+            pd.point_data['scalars'] = scalars_sel
+            cubes = pd.glyph(geom=pv.Cube(), orient=False, scale=False,
+                             factor=0.9)
+            plotter.add_mesh(cubes, cmap=cmap, clim=(vmin, vmax),
+                             opacity=0.5)
+        else:
+            print("Warning: no surface voxels above low_t; nothing to draw.")
 
     elif mode == 'iso':
         level = (float(data.max()) / 2.0
