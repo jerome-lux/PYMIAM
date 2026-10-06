@@ -376,7 +376,15 @@ def view_vector_field(
         nz = mags > 1e-10
         if np.any(nz):
             # Create a filtered grid with only non-zero vectors
-            grid_filtered = grid.extract_points(nz)
+            # Workaround for PyVista extract_points bug with ImageData
+            points = grid.points[nz]
+            grid_filtered = pv.PolyData(points)
+            # Copy point data from original grid to filtered grid
+            for key in grid.point_data.keys():
+                if key != "vectors":
+                    grid_filtered.point_data[key] = grid.point_data[key][nz]
+            # Copy vectors
+            grid_filtered.point_data["vectors"] = grid.point_data["vectors"][nz]
             # Normalize vectors for line representation to keep lines visible
             # (vectors may be scaled by scalar field, making them too long)
             vectors_filtered = grid_filtered.point_data["vectors"]
@@ -671,7 +679,7 @@ def view_field(
             sphere_direction = (azimuth + np.pi) / (2 * np.pi)
             sphere.point_data["direction"] = sphere_direction
 
-            # Position sphere to the right of the data
+             # Position sphere to the right of the data
             sphere.translate((nx * 1.5, 0, 0), inplace=True)
             plotter.add_mesh(sphere, scalars="direction", cmap="hsv", show_scalar_bar=False)
 
@@ -682,7 +690,15 @@ def view_field(
         nz = mags > 1e-10
         if np.any(nz):
             # Create a filtered grid with only non-zero vectors
-            grid_filtered = grid.extract_points(nz)
+            # Workaround for PyVista extract_points bug with ImageData
+            points = grid.points[nz]
+            grid_filtered = pv.PolyData(points)
+            # Copy point data from original grid to filtered grid
+            for key in grid.point_data.keys():
+                if key != "vectors":
+                    grid_filtered.point_data[key] = grid.point_data[key][nz]
+            # Copy vectors
+            grid_filtered.point_data["vectors"] = grid.point_data["vectors"][nz]
             # Normalize vectors for line representation to keep lines visible
             # (vectors may be scaled by scalar field, making them too long)
             vectors_filtered = grid_filtered.point_data["vectors"]
