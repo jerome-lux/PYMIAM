@@ -38,8 +38,8 @@ rest of the package keeps working when it is not installed.
 
 # -- scalar-field visualization -------------------------------------------------
 
-def view_scalar_field(data, mode='plane', low_t=1, high_t=None,
-                      colormap='gray', interactive=False):
+
+def view_scalar_field(data, mode="plane", low_t=1, high_t=None, colormap="gray", interactive=False):
     """Visualize a 2-D or 3-D scalar field with PyVista.
 
     Parameters
@@ -91,18 +91,16 @@ def view_scalar_field(data, mode='plane', low_t=1, high_t=None,
     if ndim == 3:
         nx, ny, nz = data.shape
         grid = pv.ImageData(dimensions=(nx, ny, nz))
-        grid.point_data['scalars'] = data.ravel(order='F')
+        grid.point_data["scalars"] = data.ravel(order="F")
     elif ndim == 2:
         nx, ny = data.shape
         grid = pv.ImageData(dimensions=(nx, ny, 1))
-        grid.point_data['scalars'] = data.ravel(order='F')
+        grid.point_data["scalars"] = data.ravel(order="F")
     else:
-        raise ValueError(
-            "data must be 2-D or 3-D "
-            "(got {} dimensions)".format(ndim))
+        raise ValueError("data must be 2-D or 3-D " "(got {} dimensions)".format(ndim))
 
     # Normalise the historical 'black-white' alias to a PyVista colormap.
-    cmap = 'gray' if colormap == 'black-white' else colormap
+    cmap = "gray" if colormap == "black-white" else colormap
 
     vmin, vmax = float(data.min()), float(data.max())
 
@@ -110,42 +108,39 @@ def view_scalar_field(data, mode='plane', low_t=1, high_t=None,
         plotter = pv.Plotter(notebook=False, off_screen=False)
     else:
         plotter = pv.Plotter()
-    plotter.add_bounding_box(color='black')
+    plotter.add_bounding_box(color="black")
 
-    if mode == 'plane':
+    if mode == "plane":
         if ndim == 3:
-            for axis in ('x', 'y', 'z'):
+            for axis in ("x", "y", "z"):
                 sl = grid.slice(normal=axis)
-                plotter.add_mesh(sl, cmap=cmap,
-                                 clim=(vmin, vmax))
+                plotter.add_mesh(sl, cmap=cmap, clim=(vmin, vmax))
         else:
-            plotter.add_mesh(grid, cmap=cmap,
-                             clim=(vmin, vmax))
+            plotter.add_mesh(grid, cmap=cmap, clim=(vmin, vmax))
 
-    elif mode == 'volume':
+    elif mode == "volume":
         if ndim == 3:
-            plotter.add_volume(grid, cmap=cmap, opacity='linear')
+            plotter.add_volume(grid, cmap=cmap, opacity="linear")
         else:
-            plotter.add_mesh(grid, cmap=cmap,
-                             clim=(vmin, vmax))
+            plotter.add_mesh(grid, cmap=cmap, clim=(vmin, vmax))
 
-    elif mode == 'cube':
+    elif mode == "cube":
         # Manual filtering: threshold filter is broken in PyVista 0.49
-        scalars_flat = data.ravel(order='F')
+        scalars_flat = data.ravel(order="F")
         mask = scalars_flat >= low_t
         if np.any(mask):
             pts = grid.points[mask]
             scalars_sel = scalars_flat[mask]
             pd = pv.PolyData(pts)
-            pd.point_data['scalars'] = scalars_sel
-            cubes = pd.glyph(geom=pv.Cube(), orient=False, scale=False,
-                             factor=0.9)
+            pd.point_data["scalars"] = scalars_sel
+            cubes = pd.glyph(geom=pv.Cube(), orient=False, scale=False, factor=0.9)
             plotter.add_mesh(cubes, cmap=cmap, clim=(vmin, vmax))
         else:
             print("Warning: no voxels above low_t; nothing to draw.")
 
-    elif mode == 'cube2':
+    elif mode == "cube2":
         import scipy.ndimage as nd
+
         # Surface voxels only: foreground voxels that touch the
         # background.  Using binary_erosion is cheaper than a full
         # distance transform and avoids the border false-positives
@@ -154,51 +149,57 @@ def view_scalar_field(data, mode='plane', low_t=1, high_t=None,
         interior = nd.binary_erosion(binary)
         surface = binary & ~interior
         # Manual filtering instead of broken threshold filter
-        scalars_flat = data.ravel(order='F')
-        surface_flat = surface.ravel(order='F')
+        scalars_flat = data.ravel(order="F")
+        surface_flat = surface.ravel(order="F")
         # Keep surface voxels that are also above low_t
         mask = surface_flat & (scalars_flat >= low_t)
         if np.any(mask):
             pts = grid.points[mask]
             scalars_sel = np.where(surface_flat[mask], scalars_flat[mask], 0)
             pd = pv.PolyData(pts)
-            pd.point_data['scalars'] = scalars_sel
-            cubes = pd.glyph(geom=pv.Cube(), orient=False, scale=False,
-                             factor=0.9)
+            pd.point_data["scalars"] = scalars_sel
+            cubes = pd.glyph(geom=pv.Cube(), orient=False, scale=False, factor=0.9)
             plotter.add_mesh(cubes, cmap=cmap, clim=(vmin, vmax))
         else:
             print("Warning: no surface voxels above low_t; nothing to draw.")
 
-    elif mode == 'iso':
+    elif mode == "iso":
         level = float(data.max()) / 2.0 if high_t is None else float(high_t)
         iso = grid.contour([level])
-        plotter.add_mesh(iso, cmap=cmap,
-                         clim=(vmin, vmax))
+        plotter.add_mesh(iso, cmap=cmap, clim=(vmin, vmax))
 
     else:
-        raise ValueError(
-            "unknown mode {!r} "
-            "(expected: 'plane', 'volume', 'cube', 'cube2', 'iso')"
-            .format(mode))
+        raise ValueError("unknown mode {!r} " "(expected: 'plane', 'volume', 'cube', 'cube2', 'iso')".format(mode))
 
     plotter.show()
 
 
 # -- convenience wrappers ------------------------------------------------------
 
-def view_file(vtkfile, mode='plane', low_t=1, high_t=None, colormap='gray'):
+
+def view_file(vtkfile, mode="plane", low_t=1, high_t=None, colormap="gray"):
     """Load a VTK image file and pass its scalar data to *view_scalar_field*."""
-    view_scalar_field(vtk_file_to_numpy(vtkfile).squeeze(),
-                      mode, low_t, high_t, colormap)
+    view_scalar_field(vtk_file_to_numpy(vtkfile).squeeze(), mode, low_t, high_t, colormap)
 
 
 # -- vector-field visualization ------------------------------------------------
 
-def view_vector_field(x, y, z, scalar=None, representation='arrow',
-                      coloring='auto', scale_factor=1.0,
-                      overlay=None, overlay_mode='iso',
-                      overlay_level=None, colormap='viridis',
-                      interactive=False):
+
+def view_vector_field(
+    x,
+    y,
+    z,
+    scalar=None,
+    representation="arrow",
+    coloring="auto",
+    scale_factor=1.0,
+    decimation=1,
+    overlay=None,
+    overlay_mode="iso",
+    overlay_level=None,
+    colormap="viridis",
+    interactive=False,
+):
     """Visualize a 3-D vector field with PyVista.
 
     Parameters
@@ -230,6 +231,10 @@ def view_vector_field(x, y, z, scalar=None, representation='arrow',
           given, otherwise ``'direction'``.
     scale_factor : float, optional
         Overall scale applied to glyph size / line length.
+    decimation : int, optional
+        Subsampling factor for visualization. ``1`` means no decimation,
+        ``2`` means keep every 2nd point in each dimension, etc.
+        Reduces rendering time and memory usage. Default is ``1``.
     overlay : ndarray or None, optional
         Optional scalar field (same shape as *x*) rendered on top of the
         vector field to reveal underlying structure.
@@ -264,52 +269,61 @@ def view_vector_field(x, y, z, scalar=None, representation='arrow',
     if x.shape != y.shape or x.shape != z.shape:
         raise ValueError("x, y, z must have the same shape")
     if x.ndim != 3:
-        raise ValueError(
-            "x, y, z must be 3-D arrays "
-            "(got {} dimensions)".format(x.ndim))
+        raise ValueError("x, y, z must be 3-D arrays " "(got {} dimensions)".format(x.ndim))
+
+    # Apply decimation if requested
+    if decimation > 1:
+        x = x[::decimation, ::decimation, ::decimation]
+        y = y[::decimation, ::decimation, ::decimation]
+        z = z[::decimation, ::decimation, ::decimation]
+        if scalar is not None:
+            scalar = scalar[::decimation, ::decimation, ::decimation]
+        if overlay is not None:
+            overlay = overlay[::decimation, ::decimation, ::decimation]
 
     nx, ny, nz = x.shape
     n_pts = nx * ny * nz
 
     # -- build the grid + vector array ----------------------------------
     grid = pv.ImageData(dimensions=(nx, ny, nz))
-    vectors = np.stack([
-        x.ravel(order='F'),
-        y.ravel(order='F'),
-        z.ravel(order='F'),
-    ], axis=1).astype(np.float64)
+    vectors = np.stack(
+        [
+            x.ravel(order="F"),
+            y.ravel(order="F"),
+            z.ravel(order="F"),
+        ],
+        axis=1,
+    ).astype(np.float64)
 
     # Scale vectors by the scalar field when provided.
     if scalar is not None:
-        scalar_flat = np.asarray(scalar).ravel(order='F').astype(np.float64)
+        scalar_flat = np.asarray(scalar).ravel(order="F").astype(np.float64)
         if scalar_flat.shape != (n_pts,):
-            raise ValueError(
-                "scalar must have the same shape as x, y, z")
+            raise ValueError("scalar must have the same shape as x, y, z")
         vectors = vectors * scalar_flat[:, np.newaxis]
-        grid.point_data['scalars'] = scalar_flat
+        grid.point_data["scalars"] = scalar_flat
 
-    grid.point_data['vectors'] = vectors
+    grid.point_data["vectors"] = vectors
 
     # Pre-compute magnitudes (used for glyph scaling and 'magnitude'
     # coloring).
     mags = np.linalg.norm(vectors, axis=1)
     mags_safe = np.where(mags == 0, 1e-10, mags)
-    grid.point_data['magnitudes'] = mags_safe
+    grid.point_data["magnitudes"] = mags_safe
 
     # -- resolve coloring mode ------------------------------------------
-    if coloring == 'auto':
-        coloring = 'scalar' if scalar is not None else 'direction'
+    if coloring == "auto":
+        coloring = "scalar" if scalar is not None else "direction"
 
-    if coloring == 'scalar':
+    if coloring == "scalar":
         if scalar is None:
-            raise ValueError(
-                "coloring='scalar' requires a non-None scalar field")
-        color_array = 'scalars'
+            raise ValueError("coloring='scalar' requires a non-None scalar field")
+        color_array = "scalars"
         cmap = colormap
-    elif coloring == 'magnitude':
-        color_array = 'magnitudes'
+    elif coloring == "magnitude":
+        color_array = "magnitudes"
         cmap = colormap
-    elif coloring == 'direction':
+    elif coloring == "direction":
         # Single hemisphere mapping: fold vectors into the upper
         # hemisphere (z >= 0), then encode the azimuth in [0, 1) for
         # a cyclic colour wheel.  Antipodal directions map to the same
@@ -317,91 +331,136 @@ def view_vector_field(x, y, z, scalar=None, representation='arrow',
         dirs = vectors / mags_safe[:, np.newaxis]
         dirs[dirs[:, 2] < 0] *= -1
         azimuth = np.arctan2(dirs[:, 1], dirs[:, 0])
-        grid.point_data['direction'] = (azimuth + np.pi) / (2 * np.pi)
-        color_array = 'direction'
-        cmap = 'hsv'
+        grid.point_data["direction"] = (azimuth + np.pi) / (2 * np.pi)
+        color_array = "direction"
+        cmap = "hsv"
     else:
         raise ValueError(
-            "unknown coloring {!r} "
-            "(expected: 'auto', 'scalar', 'direction', 'magnitude')"
-            .format(coloring))
+            "unknown coloring {!r} " "(expected: 'auto', 'scalar', 'direction', 'magnitude')".format(coloring)
+        )
 
     # -- plotter ----------------------------------------------------------
     if interactive:
         plotter = pv.Plotter(notebook=False, off_screen=False)
     else:
         plotter = pv.Plotter()
-    plotter.add_bounding_box(color='black')
+    plotter.add_bounding_box(color="black")
 
     # -- glyphs / lines -------------------------------------------------
-    if representation == 'arrow':
-        glyph = grid.glyph(orient='vectors', scale='magnitudes',
-                           factor=scale_factor, geom=pv.Arrow())
-        plotter.add_mesh(glyph, scalars=color_array, cmap=cmap)
+    if representation == "arrow":
+        glyph = grid.glyph(orient="vectors", scale="magnitudes", factor=scale_factor, geom=pv.Arrow())
+        # Hide colorbar for direction coloring (cyclic, no meaningful scale)
+        show_bar = coloring != "direction"
+        plotter.add_mesh(glyph, scalars=color_array, cmap=cmap, show_scalar_bar=show_bar)
 
-    elif representation == 'line':
+        # Add legend sphere for direction coloring
+        # if coloring == 'direction':
+        #     # Create a small sphere to show color mapping
+        #     sphere = pv.Sphere(radius=1.0, theta_resolution=30, phi_resolution=30)
+        #     points = sphere.points
+        #     directions = points / np.linalg.norm(points, axis=1)[:, np.newaxis]
+        #     dirs = directions.copy()
+        #     dirs[dirs[:, 2] < 0] *= -1
+        #     azimuth = np.arctan2(dirs[:, 1], dirs[:, 0])
+        #     sphere_direction = (azimuth + np.pi) / (2 * np.pi)
+        #     sphere.point_data['direction'] = sphere_direction
+
+        #     # Position sphere to the right of the data
+        #     sphere.translate((nx * 1.5, 0, 0), inplace=True)
+        #     plotter.add_mesh(sphere, scalars='direction', cmap='hsv', show_scalar_bar=False)
+
+    elif representation == "line":
+        # Use glyph with Line geometry for consistency with arrow mode
         # Only draw non-zero vectors to avoid degenerate line segments.
-        pts = grid.points
         mags = np.linalg.norm(vectors, axis=1)
         nz = mags > 1e-10
         if np.any(nz):
-            pts_nz = pts[nz]
-            vecs_nz = vectors[nz]
-            ends_nz = pts_nz + vecs_nz * scale_factor
-            all_pts = np.vstack([pts_nz, ends_nz])
-            n = len(pts_nz)
-            conn = np.empty((n, 3), dtype=np.int64)
-            conn[:, 0] = 2
-            conn[:, 1] = np.arange(n)
-            conn[:, 2] = np.arange(n, 2 * n)
-            line_pd = pv.PolyData(all_pts, conn.ravel())
-            # Cell data gives uniform colour per segment.
-            line_pd.cell_data[color_array] = grid.point_data[color_array][nz]
-            plotter.add_mesh(line_pd, scalars=color_array, cmap=cmap,
-                             render_lines_as_tubes=True, line_width=2)
+            # Create a filtered grid with only non-zero vectors
+            grid_filtered = grid.extract_points(nz)
+            # Normalize vectors for line representation to keep lines visible
+            # (vectors may be scaled by scalar field, making them too long)
+            vectors_filtered = grid_filtered.point_data["vectors"]
+            mags_filtered = np.linalg.norm(vectors_filtered, axis=1)
+            # Avoid division by zero - mags_filtered should all be > 1e-10
+            # due to extraction, but still protect against numerical issues
+            mags_safe = np.where(mags_filtered == 0, 1e-10, mags_filtered)
+            vectors_normalized = vectors_filtered / mags_safe[:, np.newaxis]
+            grid_filtered.point_data["vectors"] = vectors_normalized
+            grid_filtered.point_data["magnitudes"] = np.ones(len(vectors_normalized))
+
+            glyph = grid_filtered.glyph(orient="vectors", scale="magnitudes", factor=scale_factor, geom=pv.Line())
+            # Hide colorbar for direction coloring (cyclic, no meaningful scale)
+            show_bar = coloring != "direction"
+            plotter.add_mesh(
+                glyph,
+                scalars=color_array,
+                cmap=cmap,
+                render_lines_as_tubes=True,
+                line_width=2,
+                show_scalar_bar=show_bar,
+            )
+
+            # Add legend sphere for direction coloring
+            # if coloring == 'direction':
+            #     # Create a small sphere to show color mapping
+            #     sphere = pv.Sphere(radius=1.0, theta_resolution=30, phi_resolution=30)
+            #     points = sphere.points
+            #     directions = points / np.linalg.norm(points, axis=1)[:, np.newaxis]
+            #     dirs = directions.copy()
+            #     dirs[dirs[:, 2] < 0] *= -1
+            #     azimuth = np.arctan2(dirs[:, 1], dirs[:, 0])
+            #     sphere_direction = (azimuth + np.pi) / (2 * np.pi)
+            #     sphere.point_data['direction'] = sphere_direction
+
+            #     # Position sphere to the right of the data
+            #     sphere.translate((nx * 1.5, 0, 0), inplace=True)
+            #     plotter.add_mesh(sphere, scalars='direction', cmap='hsv', show_scalar_bar=False)
         else:
             print("Warning: all vectors have zero magnitude; nothing to draw.")
 
     else:
-        raise ValueError(
-            "unknown representation {!r} "
-            "(expected: 'arrow' or 'line')"
-            .format(representation))
+        raise ValueError("unknown representation {!r} " "(expected: 'arrow' or 'line')".format(representation))
 
     # -- optional scalar overlay ---------------------------------------
     if overlay is not None:
         ov = np.asarray(overlay)
         if ov.shape != x.shape:
-            raise ValueError(
-                "overlay must have the same shape as x, y, z")
+            raise ValueError("overlay must have the same shape as x, y, z")
         og = pv.ImageData(dimensions=ov.shape)
-        og.point_data['scalars'] = ov.ravel(order='F')
+        og.point_data["scalars"] = ov.ravel(order="F")
 
-        if overlay_mode == 'iso':
-            level = (float(ov.max()) / 2.0
-                     if overlay_level is None else float(overlay_level))
+        if overlay_mode == "iso":
+            level = float(ov.max()) / 2.0 if overlay_level is None else float(overlay_level)
             iso = og.contour([level])
-            plotter.add_mesh(iso, color='white', opacity=0.5,
-                             style='wireframe')
-        elif overlay_mode == 'volume':
-            plotter.add_volume(og, cmap='viridis',
-                               opacity=[0.0, 0.1, 0.3, 0.5])
+            plotter.add_mesh(iso, color="white", opacity=0.5, style="wireframe")
+        elif overlay_mode == "volume":
+            plotter.add_volume(og, cmap="viridis", opacity=[0.0, 0.1, 0.3, 0.5])
         else:
-            raise ValueError(
-                "unknown overlay_mode {!r} "
-                "(expected: 'iso' or 'volume')"
-                .format(overlay_mode))
+            raise ValueError("unknown overlay_mode {!r} " "(expected: 'iso' or 'volume')".format(overlay_mode))
 
     plotter.show()
 
 
 # -- combined scalar + vector visualization ----------------------------------
 
-def view_field(data, x, y, z, mode='iso', scalar=None,
-               representation='arrow', coloring='auto',
-               scale_factor=1.0, low_t=1, high_t=None,
-               colormap='gray', vector_colormap='viridis',
-               interactive=False):
+
+def view_field(
+    data,
+    x,
+    y,
+    z,
+    mode="iso",
+    scalar=None,
+    representation="arrow",
+    coloring="auto",
+    scale_factor=1.0,
+    decimation=1,
+    low_t=1,
+    high_t=None,
+    colormap="gray",
+    vector_colormap="viridis",
+    interactive=False,
+):
     """Overlay a 3-D vector field onto a 3-D scalar field.
 
     Combines the rendering of *view_scalar_field* and
@@ -431,6 +490,10 @@ def view_field(data, x, y, z, mode='iso', scalar=None,
         Vector colouring mode (see *view_vector_field*).
     scale_factor : float, optional
         Glyph / line scale.
+    decimation : int, optional
+        Subsampling factor for visualization. ``1`` means no decimation,
+        ``2`` means keep every 2nd point in each dimension, etc.
+        Reduces rendering time and memory usage. Default is ``1``.
     low_t, high_t : float or None, optional
         Threshold / iso-level for the scalar field (see
         *view_scalar_field*).
@@ -462,66 +525,73 @@ def view_field(data, x, y, z, mode='iso', scalar=None,
     if x.shape != data.shape:
         raise ValueError("data must have the same shape as x, y, z")
     if x.ndim != 3:
-        raise ValueError(
-            "data and x, y, z must be 3-D arrays "
-            "(got {} dimensions)".format(x.ndim))
+        raise ValueError("data and x, y, z must be 3-D arrays " "(got {} dimensions)".format(x.ndim))
+
+    # Apply decimation if requested
+    if decimation > 1:
+        data = data[::decimation, ::decimation, ::decimation]
+        x = x[::decimation, ::decimation, ::decimation]
+        y = y[::decimation, ::decimation, ::decimation]
+        z = z[::decimation, ::decimation, ::decimation]
+        if scalar is not None:
+            scalar = scalar[::decimation, ::decimation, ::decimation]
 
     nx, ny, nz = x.shape
     n_pts = nx * ny * nz
 
     # -- shared grid -----------------------------------------------------
     grid = pv.ImageData(dimensions=(nx, ny, nz))
-    grid.point_data['scalars'] = data.ravel(order='F')
+    grid.point_data["scalars"] = data.ravel(order="F")
 
     # -- vector data -----------------------------------------------------
-    vectors = np.stack([
-        x.ravel(order='F'),
-        y.ravel(order='F'),
-        z.ravel(order='F'),
-    ], axis=1).astype(np.float64)
+    vectors = np.stack(
+        [
+            x.ravel(order="F"),
+            y.ravel(order="F"),
+            z.ravel(order="F"),
+        ],
+        axis=1,
+    ).astype(np.float64)
 
     if scalar is not None:
-        scalar_flat = np.asarray(scalar).ravel(order='F').astype(np.float64)
+        scalar_flat = np.asarray(scalar).ravel(order="F").astype(np.float64)
         if scalar_flat.shape != (n_pts,):
-            raise ValueError(
-                "scalar must have the same shape as x, y, z")
+            raise ValueError("scalar must have the same shape as x, y, z")
         vectors = vectors * scalar_flat[:, np.newaxis]
-        grid.point_data['vec_scalars'] = scalar_flat
+        grid.point_data["vec_scalars"] = scalar_flat
 
-    grid.point_data['vectors'] = vectors
+    grid.point_data["vectors"] = vectors
 
     mags = np.linalg.norm(vectors, axis=1)
     mags_safe = np.where(mags == 0, 1e-10, mags)
-    grid.point_data['magnitudes'] = mags_safe
+    grid.point_data["magnitudes"] = mags_safe
 
     # -- resolve vector coloring ----------------------------------------
-    if coloring == 'auto':
-        coloring = 'scalar' if scalar is not None else 'direction'
+    if coloring == "auto":
+        coloring = "scalar" if scalar is not None else "direction"
 
-    if coloring == 'scalar':
+    if coloring == "scalar":
         if scalar is None:
-            raise ValueError(
-                "coloring='scalar' requires a non-None scalar field")
-        color_array = 'vec_scalars'
+            raise ValueError("coloring='scalar' requires a non-None scalar field")
+        color_array = "vec_scalars"
         v_cmap = vector_colormap
-    elif coloring == 'magnitude':
-        color_array = 'magnitudes'
+    elif coloring == "magnitude":
+        color_array = "magnitudes"
         v_cmap = vector_colormap
-    elif coloring == 'direction':
+    elif coloring == "direction":
         dirs = vectors / mags_safe[:, np.newaxis]
         dirs[dirs[:, 2] < 0] *= -1
         azimuth = np.arctan2(dirs[:, 1], dirs[:, 0])
-        grid.point_data['direction'] = (azimuth + np.pi) / (2 * np.pi)
-        color_array = 'direction'
-        v_cmap = 'hsv'
+        grid.point_data["direction"] = (azimuth + np.pi) / (2 * np.pi)
+        color_array = "direction"
+        v_cmap = "hsv"
     else:
         raise ValueError(
-            "unknown coloring {!r} "
-            "(expected: 'auto', 'scalar', 'direction', 'magnitude')"
-            .format(coloring))
+            "unknown coloring {!r} " "(expected: 'auto', 'scalar', 'direction', 'magnitude')".format(coloring)
+        )
 
     # -- colormap alias --------------------------------------------------
-    cmap = 'gray' if colormap == 'black-white' else colormap
+    cmap = "gray" if colormap == "black-white" else colormap
     vmin, vmax = float(data.min()), float(data.max())
 
     # -- plotter ----------------------------------------------------------
@@ -529,102 +599,133 @@ def view_field(data, x, y, z, mode='iso', scalar=None,
         plotter = pv.Plotter(notebook=False, off_screen=False)
     else:
         plotter = pv.Plotter()
-    plotter.add_bounding_box(color='black')
+    plotter.add_bounding_box(color="black")
 
     # -- scalar background (same logic as view_scalar_field) -------------
-    if mode == 'plane':
-        for axis in ('x', 'y', 'z'):
+    if mode == "plane":
+        for axis in ("x", "y", "z"):
             sl = grid.slice(normal=axis)
-            plotter.add_mesh(sl, cmap=cmap, clim=(vmin, vmax),
-                             opacity=0.6)
+            plotter.add_mesh(sl, cmap=cmap, clim=(vmin, vmax), opacity=0.6)
 
-    elif mode == 'volume':
-        plotter.add_volume(grid, cmap=cmap,
-                           opacity=[0.0, 0.1, 0.3, 0.5])
+    elif mode == "volume":
+        plotter.add_volume(grid, cmap=cmap, opacity=[0.0, 0.1, 0.3, 0.5])
 
-    elif mode == 'cube':
+    elif mode == "cube":
         # Manual filtering: threshold filter is broken in PyVista 0.49
-        scalars_flat = data.ravel(order='F')
+        scalars_flat = data.ravel(order="F")
         mask = scalars_flat >= low_t
         if np.any(mask):
             pts = grid.points[mask]
             scalars_sel = scalars_flat[mask]
             pd = pv.PolyData(pts)
-            pd.point_data['scalars'] = scalars_sel
-            cubes = pd.glyph(geom=pv.Cube(), orient=False, scale=False,
-                             factor=0.9)
-            plotter.add_mesh(cubes, cmap=cmap, clim=(vmin, vmax),
-                             opacity=0.5)
+            pd.point_data["scalars"] = scalars_sel
+            cubes = pd.glyph(geom=pv.Cube(), orient=False, scale=False, factor=0.9)
+            plotter.add_mesh(cubes, cmap=cmap, clim=(vmin, vmax), opacity=0.5)
         else:
             print("Warning: no voxels above low_t; nothing to draw.")
 
-    elif mode == 'cube2':
+    elif mode == "cube2":
         import scipy.ndimage as nd
+
         binary = data > 0
         interior = nd.binary_erosion(binary)
         surface = binary & ~interior
         # Manual filtering instead of broken threshold filter
-        scalars_flat = data.ravel(order='F')
-        surface_flat = surface.ravel(order='F')
+        scalars_flat = data.ravel(order="F")
+        surface_flat = surface.ravel(order="F")
         mask = surface_flat & (scalars_flat >= low_t)
         if np.any(mask):
             pts = grid.points[mask]
             scalars_sel = np.where(surface_flat[mask], scalars_flat[mask], 0)
             pd = pv.PolyData(pts)
-            pd.point_data['scalars'] = scalars_sel
-            cubes = pd.glyph(geom=pv.Cube(), orient=False, scale=False,
-                             factor=0.9)
-            plotter.add_mesh(cubes, cmap=cmap, clim=(vmin, vmax),
-                             opacity=0.5)
+            pd.point_data["scalars"] = scalars_sel
+            cubes = pd.glyph(geom=pv.Cube(), orient=False, scale=False, factor=0.9)
+            plotter.add_mesh(cubes, cmap=cmap, clim=(vmin, vmax), opacity=0.5)
         else:
             print("Warning: no surface voxels above low_t; nothing to draw.")
 
-    elif mode == 'iso':
-        level = (float(data.max()) / 2.0
-                 if high_t is None else float(high_t))
+    elif mode == "iso":
+        level = float(data.max()) / 2.0 if high_t is None else float(high_t)
         iso = grid.contour([level])
-        plotter.add_mesh(iso, cmap=cmap, clim=(vmin, vmax),
-                         opacity=0.4)
+        plotter.add_mesh(iso, cmap=cmap, clim=(vmin, vmax), opacity=0.4)
 
     else:
-        raise ValueError(
-            "unknown mode {!r} "
-            "(expected: 'plane', 'volume', 'cube', 'cube2', 'iso')"
-            .format(mode))
+        raise ValueError("unknown mode {!r} " "(expected: 'plane', 'volume', 'cube', 'cube2', 'iso')".format(mode))
 
     # -- vector foreground (same logic as view_vector_field) -----------
-    if representation == 'arrow':
-        glyph = grid.glyph(orient='vectors', scale='magnitudes',
-                           factor=scale_factor, geom=pv.Arrow())
-        plotter.add_mesh(glyph, scalars=color_array, cmap=v_cmap)
+    if representation == "arrow":
+        glyph = grid.glyph(orient="vectors", scale="magnitudes", factor=scale_factor, geom=pv.Arrow())
+        # Hide colorbar for direction coloring (cyclic, no meaningful scale)
+        show_bar = coloring != "direction"
+        plotter.add_mesh(glyph, scalars=color_array, cmap=v_cmap, show_scalar_bar=show_bar)
 
-    elif representation == 'line':
+        # Add legend sphere for direction coloring
+        if coloring == "direction":
+            # Create a small sphere to show color mapping
+            sphere = pv.Sphere(radius=1.0, theta_resolution=30, phi_resolution=30)
+            points = sphere.points
+            directions = points / np.linalg.norm(points, axis=1)[:, np.newaxis]
+            dirs = directions.copy()
+            dirs[dirs[:, 2] < 0] *= -1
+            azimuth = np.arctan2(dirs[:, 1], dirs[:, 0])
+            sphere_direction = (azimuth + np.pi) / (2 * np.pi)
+            sphere.point_data["direction"] = sphere_direction
+
+            # Position sphere to the right of the data
+            sphere.translate((nx * 1.5, 0, 0), inplace=True)
+            plotter.add_mesh(sphere, scalars="direction", cmap="hsv", show_scalar_bar=False)
+
+    elif representation == "line":
+        # Use glyph with Line geometry for consistency with arrow mode
         # Only draw non-zero vectors to avoid degenerate line segments.
-        pts = grid.points
         mags = np.linalg.norm(vectors, axis=1)
         nz = mags > 1e-10
         if np.any(nz):
-            pts_nz = pts[nz]
-            vecs_nz = vectors[nz]
-            ends_nz = pts_nz + vecs_nz * scale_factor
-            all_pts = np.vstack([pts_nz, ends_nz])
-            n = len(pts_nz)
-            conn = np.empty((n, 3), dtype=np.int64)
-            conn[:, 0] = 2
-            conn[:, 1] = np.arange(n)
-            conn[:, 2] = np.arange(n, 2 * n)
-            line_pd = pv.PolyData(all_pts, conn.ravel())
-            line_pd.cell_data[color_array] = grid.point_data[color_array][nz]
-            plotter.add_mesh(line_pd, scalars=color_array, cmap=v_cmap,
-                             render_lines_as_tubes=True, line_width=2)
+            # Create a filtered grid with only non-zero vectors
+            grid_filtered = grid.extract_points(nz)
+            # Normalize vectors for line representation to keep lines visible
+            # (vectors may be scaled by scalar field, making them too long)
+            vectors_filtered = grid_filtered.point_data["vectors"]
+            mags_filtered = np.linalg.norm(vectors_filtered, axis=1)
+            # Avoid division by zero - mags_filtered should all be > 1e-10
+            # due to extraction, but still protect against numerical issues
+            mags_safe = np.where(mags_filtered == 0, 1e-10, mags_filtered)
+            vectors_normalized = vectors_filtered / mags_safe[:, np.newaxis]
+            grid_filtered.point_data["vectors"] = vectors_normalized
+            grid_filtered.point_data["magnitudes"] = np.ones(len(vectors_normalized))
+
+            glyph = grid_filtered.glyph(orient="vectors", scale="magnitudes", factor=scale_factor, geom=pv.Line())
+            # Hide colorbar for direction coloring (cyclic, no meaningful scale)
+            show_bar = coloring != "direction"
+            plotter.add_mesh(
+                glyph,
+                scalars=color_array,
+                cmap=v_cmap,
+                render_lines_as_tubes=True,
+                line_width=2,
+                show_scalar_bar=show_bar,
+            )
+
+            # Add legend sphere for direction coloring
+            if coloring == "direction":
+                # Create a small sphere to show color mapping
+                sphere = pv.Sphere(radius=1.0, theta_resolution=30, phi_resolution=30)
+                points = sphere.points
+                directions = points / np.linalg.norm(points, axis=1)[:, np.newaxis]
+                dirs = directions.copy()
+                dirs[dirs[:, 2] < 0] *= -1
+                azimuth = np.arctan2(dirs[:, 1], dirs[:, 0])
+                sphere_direction = (azimuth + np.pi) / (2 * np.pi)
+                sphere.point_data["direction"] = sphere_direction
+
+                # Position sphere to the right of the data
+                sphere.translate((nx * 1.5, 0, 0), inplace=True)
+                plotter.add_mesh(sphere, scalars="direction", cmap="hsv", show_scalar_bar=False)
         else:
             print("Warning: all vectors have zero magnitude; nothing to draw.")
 
     else:
-        raise ValueError(
-            "unknown representation {!r} "
-            "(expected: 'arrow' or 'line')"
-            .format(representation))
+        raise ValueError("unknown representation {!r} " "(expected: 'arrow' or 'line')".format(representation))
 
     plotter.show()
 
@@ -646,7 +747,7 @@ class ImageSliceViewer3D:
 
     """
 
-    def __init__(self, volume, figsize=(8,8), cmap='plasma',vmin=None,vmax=None):
+    def __init__(self, volume, figsize=(8, 8), cmap="plasma", vmin=None, vmax=None):
         self.volume = volume
         self.figsize = figsize
         self.cmap = cmap
@@ -657,24 +758,30 @@ class ImageSliceViewer3D:
             self.v[1] = vmax
 
         # Call to select slice plane
-        ipyw.interact(self.view_selection, view=ipyw.RadioButtons(
-            options=['x-y','y-z', 'z-x'], value='x-y',
-            description='Slice plane selection:', disabled=False,
-            style={'description_width': 'initial'}))
+        ipyw.interact(
+            self.view_selection,
+            view=ipyw.RadioButtons(
+                options=["x-y", "y-z", "z-x"],
+                value="x-y",
+                description="Slice plane selection:",
+                disabled=False,
+                style={"description_width": "initial"},
+            ),
+        )
 
     def view_selection(self, view):
         # Transpose the volume to orient according to the slice plane selection
-        orient = {"y-z":[1,2,0], "z-x":[2,0,1], "x-y": [0,1,2]}
+        orient = {"y-z": [1, 2, 0], "z-x": [2, 0, 1], "x-y": [0, 1, 2]}
         self.vol = np.transpose(self.volume, orient[view])
         maxZ = self.vol.shape[2] - 1
 
         # Call to view a slice within the selected slice plane
-        ipyw.interact(self.plot_slice,
-                      z=ipyw.IntSlider(min=0, max=maxZ, step=1, continuous_update=False,
-                                       description='Image Slice:'))
+        ipyw.interact(
+            self.plot_slice,
+            z=ipyw.IntSlider(min=0, max=maxZ, step=1, continuous_update=False, description="Image Slice:"),
+        )
 
     def plot_slice(self, z):
         # Plot slice for the given plane and slice
         self.fig = plt.figure(figsize=self.figsize)
-        plt.imshow(self.vol[:, :, z], cmap=plt.get_cmap(self.cmap),
-                   vmin=self.v[0], vmax=self.v[1])
+        plt.imshow(self.vol[:, :, z], cmap=plt.get_cmap(self.cmap), vmin=self.v[0], vmax=self.v[1])
