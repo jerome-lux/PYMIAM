@@ -193,6 +193,7 @@ def view_vector_field(
     representation="arrow",
     coloring="auto",
     scale_factor=1.0,
+    autoscale=False,
     decimation=1,
     overlay=None,
     overlay_mode="iso",
@@ -231,6 +232,11 @@ def view_vector_field(
           given, otherwise ``'direction'``.
     scale_factor : float, optional
         Overall scale applied to glyph size / line length.
+    autoscale : bool, optional
+        If True, automatically scale vectors so the mean magnitude
+        corresponds to a length of 1 (before scale_factor is applied).
+        Useful for line representation to make vectors visible regardless
+        of scalar field magnitude. Default False.
     decimation : int, optional
         Subsampling factor for visualization. ``1`` means no decimation,
         ``2`` means keep every 2nd point in each dimension, etc.
@@ -309,6 +315,18 @@ def view_vector_field(
     # coloring).
     mags = np.linalg.norm(vectors, axis=1)
     mags_safe = np.where(mags == 0, 1e-10, mags)
+    
+    # Autoscale vectors if requested (for line representation)
+    if autoscale:
+        mean_mag = np.mean(mags_safe[mags_safe > 1e-10])
+        if mean_mag > 0:
+            scale = 1.0 / mean_mag
+            vectors *= scale
+            grid.point_data["vectors"] = vectors
+            # Recompute magnitudes after scaling
+            mags = np.linalg.norm(vectors, axis=1)
+            mags_safe = np.where(mags == 0, 1e-10, mags)
+    
     grid.point_data["magnitudes"] = mags_safe
 
     # -- resolve coloring mode ------------------------------------------
@@ -383,18 +401,10 @@ def view_vector_field(
             for key in grid.point_data.keys():
                 if key != "vectors":
                     grid_filtered.point_data[key] = grid.point_data[key][nz]
-            # Copy vectors
+            # Copy vectors (already scaled by scalar if provided, and autoscaled if requested)
             grid_filtered.point_data["vectors"] = grid.point_data["vectors"][nz]
-            # Normalize vectors for line representation to keep lines visible
-            # (vectors may be scaled by scalar field, making them too long)
-            vectors_filtered = grid_filtered.point_data["vectors"]
-            mags_filtered = np.linalg.norm(vectors_filtered, axis=1)
-            # Avoid division by zero - mags_filtered should all be > 1e-10
-            # due to extraction, but still protect against numerical issues
-            mags_safe = np.where(mags_filtered == 0, 1e-10, mags_filtered)
-            vectors_normalized = vectors_filtered / mags_safe[:, np.newaxis]
-            grid_filtered.point_data["vectors"] = vectors_normalized
-            grid_filtered.point_data["magnitudes"] = np.ones(len(vectors_normalized))
+            # Use magnitudes for scaling to preserve vector length information
+            grid_filtered.point_data["magnitudes"] = grid.point_data["magnitudes"][nz]
 
             glyph = grid_filtered.glyph(orient="vectors", scale="magnitudes", factor=scale_factor, geom=pv.Line())
             # Hide colorbar for direction coloring (cyclic, no meaningful scale)
@@ -462,6 +472,7 @@ def view_field(
     representation="arrow",
     coloring="auto",
     scale_factor=1.0,
+    autoscale=False,
     decimation=1,
     low_t=1,
     high_t=None,
@@ -498,6 +509,10 @@ def view_field(
         Vector colouring mode (see *view_vector_field*).
     scale_factor : float, optional
         Glyph / line scale.
+    autoscale : bool, optional
+        If True, automatically scale vectors so the mean magnitude
+        corresponds to a length of 1 (before scale_factor is applied).
+        Useful for line representation. Default False.
     decimation : int, optional
         Subsampling factor for visualization. ``1`` means no decimation,
         ``2`` means keep every 2nd point in each dimension, etc.
@@ -572,6 +587,18 @@ def view_field(
 
     mags = np.linalg.norm(vectors, axis=1)
     mags_safe = np.where(mags == 0, 1e-10, mags)
+    
+    # Autoscale vectors if requested (for line representation)
+    if autoscale:
+        mean_mag = np.mean(mags_safe[mags_safe > 1e-10])
+        if mean_mag > 0:
+            scale = 1.0 / mean_mag
+            vectors *= scale
+            grid.point_data["vectors"] = vectors
+            # Recompute magnitudes after scaling
+            mags = np.linalg.norm(vectors, axis=1)
+            mags_safe = np.where(mags == 0, 1e-10, mags)
+    
     grid.point_data["magnitudes"] = mags_safe
 
     # -- resolve vector coloring ----------------------------------------
@@ -697,18 +724,10 @@ def view_field(
             for key in grid.point_data.keys():
                 if key != "vectors":
                     grid_filtered.point_data[key] = grid.point_data[key][nz]
-            # Copy vectors
+            # Copy vectors (already scaled by scalar if provided, and autoscaled if requested)
             grid_filtered.point_data["vectors"] = grid.point_data["vectors"][nz]
-            # Normalize vectors for line representation to keep lines visible
-            # (vectors may be scaled by scalar field, making them too long)
-            vectors_filtered = grid_filtered.point_data["vectors"]
-            mags_filtered = np.linalg.norm(vectors_filtered, axis=1)
-            # Avoid division by zero - mags_filtered should all be > 1e-10
-            # due to extraction, but still protect against numerical issues
-            mags_safe = np.where(mags_filtered == 0, 1e-10, mags_filtered)
-            vectors_normalized = vectors_filtered / mags_safe[:, np.newaxis]
-            grid_filtered.point_data["vectors"] = vectors_normalized
-            grid_filtered.point_data["magnitudes"] = np.ones(len(vectors_normalized))
+            # Use magnitudes for scaling to preserve vector length information
+            grid_filtered.point_data["magnitudes"] = grid.point_data["magnitudes"][nz]
 
             glyph = grid_filtered.glyph(orient="vectors", scale="magnitudes", factor=scale_factor, geom=pv.Line())
             # Hide colorbar for direction coloring (cyclic, no meaningful scale)
