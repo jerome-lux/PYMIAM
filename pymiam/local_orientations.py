@@ -520,7 +520,7 @@ del _orientation_kernel_serial
 # section 4.
 
 @njit(inline="always", cache=True, error_model="numpy")
-def _smooth_field_impl(img, coords, smoothsize, x0, y0, z0, x1, y1, z1):
+def _smooth_field_impl(img, coords, smoothsize, x0, y0, z0, x1, y1, z1, scalars0=None):
     """Stage 1 of smoothing: sign-aligned vector mean.
 
     For every voxel of `coords`, accumulate the x0/y0/z0 vectors of
@@ -535,6 +535,12 @@ def _smooth_field_impl(img, coords, smoothsize, x0, y0, z0, x1, y1, z1):
 
     No division by zero when nrm == 0: a voxel whose whole window is
     zero produces a NaN.
+
+    Parameters
+    ----------
+    scalars0 : ndarray, optional
+        If provided, weights the smoothing by the scalar field length.
+        Vectors are weighted by their associated scalar values.
     """
     ncoords = coords.shape[0]
     nx = img.shape[0]
@@ -560,6 +566,12 @@ def _smooth_field_impl(img, coords, smoothsize, x0, y0, z0, x1, y1, z1):
                             ux = np.float64(x0[i, j, k])
                             uy = np.float64(y0[i, j, k])
                             uz = np.float64(z0[i, j, k])
+                            # Weight by scalar if provided
+                            if scalars0 is not None:
+                                w = np.float64(scalars0[i, j, k])
+                                ux *= w
+                                uy *= w
+                                uz *= w
                             # Flip the neighbour when the dot product
                             # is negative.
                             nrm = np.sqrt(avx * avx + avy * avy + avz * avz)
@@ -578,9 +590,14 @@ def _smooth_field_impl(img, coords, smoothsize, x0, y0, z0, x1, y1, z1):
                                 avz += uz
 
         nrm = np.sqrt(avx * avx + avy * avy + avz * avz)
-        x1[ci, cj, ck] = np.float64(avx / nrm)
-        y1[ci, cj, ck] = np.float64(avy / nrm)
-        z1[ci, cj, ck] = np.float64(avz / nrm)
+        if nrm > 0:
+            x1[ci, cj, ck] = np.float64(avx / nrm)
+            y1[ci, cj, ck] = np.float64(avy / nrm)
+            z1[ci, cj, ck] = np.float64(avz / nrm)
+        else:
+            x1[ci, cj, ck] = np.float64(0.0)
+            y1[ci, cj, ck] = np.float64(0.0)
+            z1[ci, cj, ck] = np.float64(0.0)
 
 
 @njit(inline="always", cache=True, error_model="numpy")
@@ -639,12 +656,12 @@ def _smooth_scalar_impl(img, vectors, coords, mode_code, limit_hc,
 # the function name, which enters the `disambiguator`. The names must
 # therefore stay distinct -- that is the only thing that keeps them
 # apart.
-def _smooth_field_parallel(img, coords, smoothsize, x0, y0, z0, x1, y1, z1):
-    _smooth_field_impl(img, coords, smoothsize, x0, y0, z0, x1, y1, z1)
+def _smooth_field_parallel(img, coords, smoothsize, x0, y0, z0, x1, y1, z1, scalars0=None):
+    _smooth_field_impl(img, coords, smoothsize, x0, y0, z0, x1, y1, z1, scalars0)
 
 
-def _smooth_field_serial(img, coords, smoothsize, x0, y0, z0, x1, y1, z1):
-    _smooth_field_impl(img, coords, smoothsize, x0, y0, z0, x1, y1, z1)
+def _smooth_field_serial(img, coords, smoothsize, x0, y0, z0, x1, y1, z1, scalars0=None):
+    _smooth_field_impl(img, coords, smoothsize, x0, y0, z0, x1, y1, z1, scalars0)
 
 
 def _smooth_scalar_parallel(img, vectors, coords, mode_code, limit_hc,
@@ -849,7 +866,7 @@ def _n_dir_warning(n_dir):
 def local_orientation_field(img, list_of_coords=None, rank=2,
                             mode="length", n_dir=2, smooth=False,
                             smoothsize=1, parallel=True, smooth_iter=1,
-                            dtype=np.float32, **kwargs):
+                            smooth_weighted=False, dtype=np.float32, **kwargs):
     """Local orientation field.
 
     For every voxel of `list_of_coords`, march along the `n_dir`
@@ -898,6 +915,11 @@ def local_orientation_field(img, list_of_coords=None, rank=2,
         `smooth_iter` windows. Ignored when smooth=False; must be
         >= 1. It is not iterated to convergence: one pass is what
         the algorithm specifies, not the solution of an equation.
+    smooth_weighted : bool
+        If True, weight the smoothing by the scalar field length.
+        Vectors are weighted by their associated scalar values
+        (magnitudes) before averaging. Default False for unweighted
+        mean (original behavior).
     dtype : np.float32 or np.float64
         Storage dtype of the four returned arrays and of the double
         buffer. The internal arithmetic stays float64 in both cases
@@ -929,7 +951,7 @@ def local_orientation_field(img, list_of_coords=None, rank=2,
         raise TypeError(
             "local_orientation_field() got an unexpected argument: {0}. "
             "Accepted parameters: img, list_of_coords, rank, mode, n_dir, "
-            "smooth, smoothsize, parallel, smooth_iter, dtype.".format(
+            "smooth, smoothsize, parallel, smooth_iter, smooth_weighted, dtype.".format(
                 ", ".join(sorted(repr(k) for k in kwargs)))
         )
 
@@ -974,8 +996,12 @@ def local_orientation_field(img, list_of_coords=None, rank=2,
     if smooth:
         t1 = time.time()
         print("Smoothing")
-        print("  geometric mode (", mode,
-              "): scalar recomputed on the smoothed direction")
+        if smooth_weighted:
+            print("  geometric mode (", mode,
+                  "): scalar recomputed on the smoothed direction, weighted smoothing")
+        else:
+            print("  geometric mode (", mode,
+                  "): scalar recomputed on the smoothed direction")
 
         # Assumed cost: +3 volumes of storage. float64 -> 56 bytes per
         # voxel at the peak, float32 -> 28. At 512^3: 7.5 GB -> 3.75 GB.
@@ -997,8 +1023,12 @@ def local_orientation_field(img, list_of_coords=None, rank=2,
             if it % 2 == 1:
                 src_x, src_y, src_z, dst_x, dst_y, dst_z = (
                     dst_x, dst_y, dst_z, src_x, src_y, src_z)
-            field_fn(img, coords, smoothsize, src_x, src_y, src_z,
-                     dst_x, dst_y, dst_z)
+            if smooth_weighted:
+                field_fn(img, coords, smoothsize, src_x, src_y, src_z,
+                         dst_x, dst_y, dst_z, scalars)
+            else:
+                field_fn(img, coords, smoothsize, src_x, src_y, src_z,
+                         dst_x, dst_y, dst_z)
 
         # After the loop the smoothed field is in `dst_*` whatever the
         # number of turns (parity decides the buffer, not the result).
