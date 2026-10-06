@@ -39,7 +39,7 @@ rest of the package keeps working when it is not installed.
 # -- scalar-field visualization -------------------------------------------------
 
 def view_scalar_field(data, mode='plane', low_t=1, high_t=None,
-                      colormap='gray'):
+                      colormap='gray', interactive=False):
     """Visualize a 2-D or 3-D scalar field with PyVista.
 
     Parameters
@@ -70,6 +70,10 @@ def view_scalar_field(data, mode='plane', low_t=1, high_t=None,
     colormap : str, optional
         Matplotlib / PyVista colormap name.  Default ``'gray'``
         (equivalent to the historical Mayavi ``'black-white'``).
+    interactive : bool, optional
+        If ``True``, force an interactive window (``Plotter(notebook=False,
+        off_screen=False)``).  Default ``False`` (uses PyVista's
+        auto-detection; typically inline in notebooks, windowed otherwise).
 
     Notes
     -----
@@ -101,7 +105,11 @@ def view_scalar_field(data, mode='plane', low_t=1, high_t=None,
     cmap = 'gray' if colormap == 'black-white' else colormap
 
     vmin, vmax = float(data.min()), float(data.max())
-    plotter = pv.Plotter()
+
+    if interactive:
+        plotter = pv.Plotter(notebook=False, off_screen=False)
+    else:
+        plotter = pv.Plotter()
     plotter.add_bounding_box(color='black')
 
     if mode == 'plane':
@@ -174,7 +182,8 @@ def view_file(vtkfile, mode='plane', low_t=1, high_t=None, colormap='gray'):
 def view_vector_field(x, y, z, scalar=None, representation='arrow',
                       coloring='auto', scale_factor=1.0,
                       overlay=None, overlay_mode='iso',
-                      overlay_level=None, colormap='viridis'):
+                      overlay_level=None, colormap='viridis',
+                      interactive=False):
     """Visualize a 3-D vector field with PyVista.
 
     Parameters
@@ -190,7 +199,8 @@ def view_vector_field(x, y, z, scalar=None, representation='arrow',
         ``'scalar'``).
     representation : {'arrow', 'line'}, optional
         Glyph representation: oriented 3-D arrows (``'arrow'``) or
-        simple line segments (``'line'``).
+        simple line segments (``'line'``).  For ``'line'``, only
+        non-zero vectors are drawn.
     coloring : {'auto', 'scalar', 'direction', 'magnitude'}, optional
         How to colour the glyphs:
 
@@ -220,6 +230,10 @@ def view_vector_field(x, y, z, scalar=None, representation='arrow',
     colormap : str, optional
         Matplotlib / PyVista colormap for ``'scalar'`` and
         ``'magnitude'`` coloring modes (default ``'viridis'``).
+    interactive : bool, optional
+        If ``True``, force an interactive window (``Plotter(notebook=False,
+        off_screen=False)``).  Default ``False`` (uses PyVista's
+        auto-detection; typically inline in notebooks, windowed otherwise).
 
     Notes
     -----
@@ -297,7 +311,11 @@ def view_vector_field(x, y, z, scalar=None, representation='arrow',
             "(expected: 'auto', 'scalar', 'direction', 'magnitude')"
             .format(coloring))
 
-    plotter = pv.Plotter()
+    # -- plotter ----------------------------------------------------------
+    if interactive:
+        plotter = pv.Plotter(notebook=False, off_screen=False)
+    else:
+        plotter = pv.Plotter()
     plotter.add_bounding_box(color='black')
 
     # -- glyphs / lines -------------------------------------------------
@@ -307,20 +325,27 @@ def view_vector_field(x, y, z, scalar=None, representation='arrow',
         plotter.add_mesh(glyph, scalars=color_array, cmap=cmap)
 
     elif representation == 'line':
+        # Only draw non-zero vectors to avoid degenerate line segments.
         pts = grid.points
-        ends = pts + vectors * scale_factor
-        all_pts = np.vstack([pts, ends])
-        n = len(pts)
-        # VTK line connectivity: [2, p0, p1, 2, p2, p3, ...]
-        conn = np.empty((n, 3), dtype=np.int64)
-        conn[:, 0] = 2
-        conn[:, 1] = np.arange(n)
-        conn[:, 2] = np.arange(n, 2 * n)
-        line_pd = pv.PolyData(all_pts, conn.ravel())
-        # Cell data gives uniform colour per segment.
-        line_pd.cell_data[color_array] = grid.point_data[color_array]
-        plotter.add_mesh(line_pd, scalars=color_array, cmap=cmap,
-                         render_lines_as_tubes=True, line_width=2)
+        mags = np.linalg.norm(vectors, axis=1)
+        nz = mags > 1e-10
+        if np.any(nz):
+            pts_nz = pts[nz]
+            vecs_nz = vectors[nz]
+            ends_nz = pts_nz + vecs_nz * scale_factor
+            all_pts = np.vstack([pts_nz, ends_nz])
+            n = len(pts_nz)
+            conn = np.empty((n, 3), dtype=np.int64)
+            conn[:, 0] = 2
+            conn[:, 1] = np.arange(n)
+            conn[:, 2] = np.arange(n, 2 * n)
+            line_pd = pv.PolyData(all_pts, conn.ravel())
+            # Cell data gives uniform colour per segment.
+            line_pd.cell_data[color_array] = grid.point_data[color_array][nz]
+            plotter.add_mesh(line_pd, scalars=color_array, cmap=cmap,
+                             render_lines_as_tubes=True, line_width=2)
+        else:
+            print("Warning: all vectors have zero magnitude; nothing to draw.")
 
     else:
         raise ValueError(
@@ -360,7 +385,8 @@ def view_vector_field(x, y, z, scalar=None, representation='arrow',
 def view_field(data, x, y, z, mode='iso', scalar=None,
                representation='arrow', coloring='auto',
                scale_factor=1.0, low_t=1, high_t=None,
-               colormap='gray', vector_colormap='viridis'):
+               colormap='gray', vector_colormap='viridis',
+               interactive=False):
     """Overlay a 3-D vector field onto a 3-D scalar field.
 
     Combines the rendering of *view_scalar_field* and
@@ -384,7 +410,8 @@ def view_field(data, x, y, z, mode='iso', scalar=None,
         Optional per-point scale for the vectors (same semantics as
         *view_vector_field*).
     representation : {'arrow', 'line'}, optional
-        Vector representation (see *view_vector_field*).
+        Vector representation (see *view_vector_field*).  For
+        ``'line'``, only non-zero vectors are drawn.
     coloring : {'auto', 'scalar', 'direction', 'magnitude'}, optional
         Vector colouring mode (see *view_vector_field*).
     scale_factor : float, optional
@@ -398,6 +425,10 @@ def view_field(data, x, y, z, mode='iso', scalar=None,
         Colormap for ``'scalar'`` / ``'magnitude'`` vector colouring
         (default ``'viridis'``).  Ignored for ``'direction'`` colouring,
         which uses ``'hsv'``.
+    interactive : bool, optional
+        If ``True``, force an interactive window (``Plotter(notebook=False,
+        off_screen=False)``).  Default ``False`` (uses PyVista's
+        auto-detection; typically inline in notebooks, windowed otherwise).
 
     Notes
     -----
@@ -478,7 +509,11 @@ def view_field(data, x, y, z, mode='iso', scalar=None,
     cmap = 'gray' if colormap == 'black-white' else colormap
     vmin, vmax = float(data.min()), float(data.max())
 
-    plotter = pv.Plotter()
+    # -- plotter ----------------------------------------------------------
+    if interactive:
+        plotter = pv.Plotter(notebook=False, off_screen=False)
+    else:
+        plotter = pv.Plotter()
     plotter.add_bounding_box(color='black')
 
     # -- scalar background (same logic as view_scalar_field) -------------
@@ -533,18 +568,26 @@ def view_field(data, x, y, z, mode='iso', scalar=None,
         plotter.add_mesh(glyph, scalars=color_array, cmap=v_cmap)
 
     elif representation == 'line':
+        # Only draw non-zero vectors to avoid degenerate line segments.
         pts = grid.points
-        ends = pts + vectors * scale_factor
-        all_pts = np.vstack([pts, ends])
-        n = len(pts)
-        conn = np.empty((n, 3), dtype=np.int64)
-        conn[:, 0] = 2
-        conn[:, 1] = np.arange(n)
-        conn[:, 2] = np.arange(n, 2 * n)
-        line_pd = pv.PolyData(all_pts, conn.ravel())
-        line_pd.cell_data[color_array] = grid.point_data[color_array]
-        plotter.add_mesh(line_pd, scalars=color_array, cmap=v_cmap,
-                         render_lines_as_tubes=True, line_width=2)
+        mags = np.linalg.norm(vectors, axis=1)
+        nz = mags > 1e-10
+        if np.any(nz):
+            pts_nz = pts[nz]
+            vecs_nz = vectors[nz]
+            ends_nz = pts_nz + vecs_nz * scale_factor
+            all_pts = np.vstack([pts_nz, ends_nz])
+            n = len(pts_nz)
+            conn = np.empty((n, 3), dtype=np.int64)
+            conn[:, 0] = 2
+            conn[:, 1] = np.arange(n)
+            conn[:, 2] = np.arange(n, 2 * n)
+            line_pd = pv.PolyData(all_pts, conn.ravel())
+            line_pd.cell_data[color_array] = grid.point_data[color_array][nz]
+            plotter.add_mesh(line_pd, scalars=color_array, cmap=v_cmap,
+                             render_lines_as_tubes=True, line_width=2)
+        else:
+            print("Warning: all vectors have zero magnitude; nothing to draw.")
 
     else:
         raise ValueError(
