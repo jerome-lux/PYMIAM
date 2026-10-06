@@ -1,7 +1,7 @@
 """pymiam -- analysis of porous medium images.
 
     Aggregation of the submodules. Each `import *` is guarded: a
-    missing optional dependency (cupy, vtk, mayavi, tvtk, PIL,
+    missing optional dependency (cupy, vtk, pyvista, PIL,
     numba...) must not prevent the rest of the package from
     importing. The optional dependencies are imported inside the
     functions that use them or under an import guard at module

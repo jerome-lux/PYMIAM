@@ -23,134 +23,336 @@
 import numpy as np
 import ipywidgets as ipyw
 import matplotlib.pyplot as plt
-#~ from traits.api import HasTraits, Instance, Property, Enum
-#~ from tvtk.pyface.scene_editor import SceneEditor
-#~ from mayavi.core.ui.engine_view import EngineView
-#~ from mayavi.tools.mlab_scene_model import MlabSceneModel
 
-import os
-os.environ['ETS_TOOLKIT'] = 'qt4'
-
-#Local import
+# Local import
 from .io import vtk_file_to_numpy
 
 """Collection of functions for visualizing, converting and
-filtering VTK and ITK images, and numpy arrays"""
+filtering VTK and ITK images, and numpy arrays.
+
+The visualization back-end is PyVista (which wraps VTK).
+PyVista is imported lazily inside each function so that the
+rest of the package keeps working when it is not installed.
+"""
 
 
+# -- scalar-field visualization -------------------------------------------------
 
-def view_vectors(x,y,z):
+def view_scalar_field(data, mode='plane', low_t=1, high_t=None,
+                      colormap='gray'):
+    """Visualize a 2-D or 3-D scalar field with PyVista.
 
-    from mayavi import mlab
-    mlab.figure(bgcolor=(1,1,1),size=(600,600))
+    Parameters
+    ----------
+    data : ndarray
+        2-D ``(nx, ny)`` or 3-D ``(nx, ny, nz)`` array of scalar
+        values.  Axis ordering follows the pymiam convention: axis 0 is
+        *x*, axis 1 is *y*, axis 2 is *z* (see ``pymiam.io``).
+    mode : str, optional
+        Visualization mode:
 
-    vec=mlab.pipeline.vector_scatter(x,y,z)
-    vectors=mlab.pipeline.glyph(vec,mode='2darrow',scale_mode='vector',scale_factor=5,line_width=2)
-    vectors.glyph.color_mode='color_by_vector'
+        * ``'plane'`` -- orthogonal image-plane slices for 3-D data,
+          or a plain surface for 2-D data.
+        * ``'volume'`` -- semi-transparent volumetric rendering with a
+          piecewise-linear opacity ramp.
+        * ``'cube'`` -- cube-shaped glyphs placed at grid points whose
+          scalar value lies above *low_t*.
+        * ``'cube2'`` -- like ``'cube'`` but only surface voxels (those
+          touching the background) are rendered, using a fast
+          binary-erosion rather than a full distance transform.
+        * ``'iso'`` -- isosurface at *high_t* (or the mid-range value
+          when *high_t* is ``None``).
+    low_t : float, optional
+        Lower threshold for ``'cube'`` / ``'cube2'`` modes.
+    high_t : float or None, optional
+        Upper threshold for ``'cube'`` / ``'cube2'``, or iso-level for
+        ``'iso'`` (defaults to ``data.max() / 2``).
+    colormap : str, optional
+        Matplotlib / PyVista colormap name.  Default ``'gray'``
+        (equivalent to the historical Mayavi ``'black-white'``).
 
-    mlab.outline(color=(0,0,0))
-    mlab.show()
+    Notes
+    -----
+    Requires the optional dependency *pyvista* (provided by the ``vizu``
+    extras).
+    """
+    import pyvista as pv
 
+    data = np.asarray(data)
+    ndim = data.ndim
 
-def view_file(vtkfile, mode='plane',low_t=1,high_t=None):
-    view(vtk_file_to_numpy(vtkfile),mode,low_t,high_t)
+    # pymiam stores arrays as (nx, ny, nz).  VTK ImageData expects
+    # point data in x-fastest (Fortran) order, which matches
+    # data.ravel(order='F') directly.
+    if ndim == 3:
+        nx, ny, nz = data.shape
+        grid = pv.ImageData(dimensions=(nx, ny, nz))
+        grid.point_data['scalars'] = data.ravel(order='F')
+    elif ndim == 2:
+        nx, ny = data.shape
+        grid = pv.ImageData(dimensions=(nx, ny, 1))
+        grid.point_data['scalars'] = data.ravel(order='F')
+    else:
+        raise ValueError(
+            "data must be 2-D or 3-D "
+            "(got {} dimensions)".format(ndim))
 
+    # Normalise the historical 'black-white' alias to a PyVista colormap.
+    cmap = 'gray' if colormap == 'black-white' else colormap
 
-def view(data, mode='plane',low_t=1,high_t=None,colormap='black-white'):
+    vmin, vmax = float(data.min()), float(data.max())
+    plotter = pv.Plotter()
+    plotter.add_bounding_box(color='black')
 
-    """Build the pipeline from the data image (interactive
-    visualization inside ipython)"""
-
-    from mayavi import mlab
-
-    mlab.figure(bgcolor=(1,1,1))
-
-    if mode=='plane' and len(data.shape)>2:
-        scalars=mlab.pipeline.scalar_field(data)
-        #~ engine.add_source(scalars)
-
-        x=mlab.pipeline.image_plane_widget(scalars,plane_orientation='x_axes',slice_index=0,colormap=colormap)
-        y=mlab.pipeline.image_plane_widget(scalars,plane_orientation='y_axes',slice_index=0,colormap=colormap)
-        z=mlab.pipeline.image_plane_widget(scalars,plane_orientation='z_axes',slice_index=0,colormap=colormap)
-        #engine.add_module(x)
-        #engine.add_module(y)
-        #engine.add_module(z)
-
-    elif mode=='plane' and len(data.shape)<3:
-        scalars=mlab.pipeline.scalar_field(data)
-        #~ engine.add_source(scalars)
-        mlab.pipeline.surface(scalars)
-
-    elif mode=='volume':
-        if len(data.shape)==3:
-            scalars=mlab.pipeline.scalar_field(data)
-            #~ engine.add_source(scalars)
-
-            #mlab.contour3d(scalars,contours=10)
-            vol=mlab.pipeline.volume(scalars)
-            from tvtk.util.ctf import PiecewiseFunction
-            # By default an opacity gradient is imposed between
-            # the min and the max of the image.
-            otf = PiecewiseFunction()
-            otf.add_point(data.min(), 0)
-            otf.add_point(data.max(),1)
-            vol._otf = otf
-            vol._volume_property.set_scalar_opacity(otf)
-
-            #engine.add_module(vol)
-
-        elif len(data.shape)<3:
-            #mlab.imshow(data) Does not work in Mint Nadia - 14.05.2013
-            scalars=mlab.pipeline.scalar_field(data)
-            #~ engine.add_source(scalars)
-            mlab.pipeline.surface(scalars)
-
-    elif mode=='cube':
-        scalars=mlab.pipeline.scalar_field(data)
-        #~ engine.add_source(scalars)
-        # Threshold needed, otherwise all the pixels would be
-        # rendered...
-        if high_t:
-            t=mlab.pipeline.threshold(scalars,low=low_t,up=high_t)
+    if mode == 'plane':
+        if ndim == 3:
+            for axis in ('x', 'y', 'z'):
+                sl = grid.slice(normal=axis)
+                plotter.add_mesh(sl, cmap=cmap,
+                                 clim=(vmin, vmax))
         else:
-            t=mlab.pipeline.threshold(scalars,low=low_t)
-        t.filter_type = 'points'
-        vol=mlab.pipeline.glyph(t,mode='cube',scale_mode='none')
-        #source1.add_filter(t)
-        #engine.add_module(vol)
+            plotter.add_mesh(grid, cmap=cmap,
+                             clim=(vmin, vmax))
 
-    elif mode=='cube2':
+    elif mode == 'volume':
+        if ndim == 3:
+            plotter.add_volume(grid, cmap=cmap, opacity='linear')
+        else:
+            plotter.add_mesh(grid, cmap=cmap,
+                             clim=(vmin, vmax))
+
+    elif mode == 'cube':
+        t = grid.threshold(low_t)
+        cubes = t.glyph(geom=pv.Cube(), orient=False, scale=False,
+                        factor=0.9)
+        plotter.add_mesh(cubes, cmap=cmap,
+                         clim=(vmin, vmax))
+
+    elif mode == 'cube2':
         import scipy.ndimage as nd
-        distimg=nd.distance_transform_cdt(data,metric='taxicab')
-        distimg[:,:,0]=1;distimg[:,:,-1]=1;distimg[:,-1,:]=1
-        distimg[:,0,:]=1;distimg[-1,:,:]=1;distimg[0,:,:]=1
+        # Surface voxels only: foreground voxels that touch the
+        # background.  Using binary_erosion is cheaper than a full
+        # distance transform and avoids the border false-positives
+        # that the old Mayavi path introduced by sealing borders.
+        binary = data > 0
+        interior = nd.binary_erosion(binary)
+        surface = binary & ~interior
+        mask = np.where(surface, data, 0)
+        g2 = pv.ImageData(dimensions=data.shape)
+        g2.point_data['scalars'] = mask.ravel(order='F')
+        t = g2.threshold(low_t)
+        cubes = t.glyph(geom=pv.Cube(), orient=False, scale=False,
+                        factor=0.9)
+        plotter.add_mesh(cubes, cmap=cmap,
+                         clim=(vmin, vmax))
 
-        scalars=mlab.pipeline.scalar_field(np.where(distimg==1,data,0))
-        #~ engine.add_source(scalars)
-        t=mlab.pipeline.threshold(scalars,low=low_t)
-        t.filter_type = 'points'
-        vol=mlab.pipeline.glyph(t,mode='cube',scale_mode='none')
+    elif mode == 'iso':
+        level = float(data.max()) / 2.0 if high_t is None else float(high_t)
+        iso = grid.contour([level])
+        plotter.add_mesh(iso, cmap=cmap,
+                         clim=(vmin, vmax))
 
-    elif mode=='iso':
-        scalars=mlab.pipeline.scalar_field(data)
-        #~ engine.add_source(scalars)
-        if high_t==None:
-            iso=mlab.pipeline.iso_surface(scalars,contours=[float(data.max())/2.0])
+    else:
+        raise ValueError(
+            "unknown mode {!r} "
+            "(expected: 'plane', 'volume', 'cube', 'cube2', 'iso')"
+            .format(mode))
+
+    plotter.show()
+
+
+# -- convenience wrappers ------------------------------------------------------
+
+def view_file(vtkfile, mode='plane', low_t=1, high_t=None, colormap='gray'):
+    """Load a VTK image file and pass its scalar data to *view_scalar_field*."""
+    view_scalar_field(vtk_file_to_numpy(vtkfile).squeeze(),
+                      mode, low_t, high_t, colormap)
+
+
+# -- vector-field visualization ------------------------------------------------
+
+def view_vector_field(x, y, z, scalar=None, representation='arrow',
+                      coloring='auto', scale_factor=1.0,
+                      overlay=None, overlay_mode='iso',
+                      overlay_level=None, colormap='viridis'):
+    """Visualize a 3-D vector field with PyVista.
+
+    Parameters
+    ----------
+    x, y, z : ndarray
+        3-D arrays of vector components, each of shape ``(nx, ny, nz)``
+        following the pymiam convention (axis 0 = *x*, axis 1 = *y*,
+        axis 2 = *z*).
+    scalar : ndarray or None, optional
+        Optional scalar field, same shape as *x*.  When provided the
+        vectors are multiplied point-wise by this field and the field
+        is used for coloring (if *coloring* is ``'auto'`` or
+        ``'scalar'``).
+    representation : {'arrow', 'line'}, optional
+        Glyph representation: oriented 3-D arrows (``'arrow'``) or
+        simple line segments (``'line'``).
+    coloring : {'auto', 'scalar', 'direction', 'magnitude'}, optional
+        How to colour the glyphs:
+
+        * ``'scalar'`` -- colour by the *scalar* field (requires
+          *scalar* to be non-``None``).
+        * ``'direction'`` -- colour by orientation using a **single
+          hemisphere mapping**: vectors are projected onto the upper
+          hemisphere and the azimuthal angle is mapped to a cyclic
+          colour wheel (HSV).  Antipodal vectors share the same colour.
+        * ``'magnitude'`` -- colour by vector magnitude.
+        * ``'auto'`` -- equivalent to ``'scalar'`` when *scalar* is
+          given, otherwise ``'direction'``.
+    scale_factor : float, optional
+        Overall scale applied to glyph size / line length.
+    overlay : ndarray or None, optional
+        Optional scalar field (same shape as *x*) rendered on top of the
+        vector field to reveal underlying structure.
+    overlay_mode : {'iso', 'volume'}, optional
+        How to render the *overlay*:
+
+        * ``'iso'`` -- isosurface at *overlay_level* (default:
+          ``overlay.max() / 2``).
+        * ``'volume'`` -- semi-transparent volumetric rendering.
+    overlay_level : float or None, optional
+        Contour level for ``overlay_mode='iso'``.  Defaults to the
+        mid-range of the overlay data.
+    colormap : str, optional
+        Matplotlib / PyVista colormap for ``'scalar'`` and
+        ``'magnitude'`` coloring modes (default ``'viridis'``).
+
+    Notes
+    -----
+    Requires the optional dependency *pyvista* (provided by the ``vizu``
+    extras).
+    """
+    import pyvista as pv
+
+    x = np.asarray(x)
+    y = np.asarray(y)
+    z = np.asarray(z)
+
+    if x.shape != y.shape or x.shape != z.shape:
+        raise ValueError("x, y, z must have the same shape")
+    if x.ndim != 3:
+        raise ValueError(
+            "x, y, z must be 3-D arrays "
+            "(got {} dimensions)".format(x.ndim))
+
+    nx, ny, nz = x.shape
+    n_pts = nx * ny * nz
+
+    # -- build the grid + vector array ----------------------------------
+    grid = pv.ImageData(dimensions=(nx, ny, nz))
+    vectors = np.stack([
+        x.ravel(order='F'),
+        y.ravel(order='F'),
+        z.ravel(order='F'),
+    ], axis=1).astype(np.float64)
+
+    # Scale vectors by the scalar field when provided.
+    if scalar is not None:
+        scalar_flat = np.asarray(scalar).ravel(order='F').astype(np.float64)
+        if scalar_flat.shape != (n_pts,):
+            raise ValueError(
+                "scalar must have the same shape as x, y, z")
+        vectors = vectors * scalar_flat[:, np.newaxis]
+        grid.point_data['scalars'] = scalar_flat
+
+    grid.point_data['vectors'] = vectors
+
+    # Pre-compute magnitudes (used for glyph scaling and 'magnitude'
+    # coloring).
+    mags = np.linalg.norm(vectors, axis=1)
+    mags_safe = np.where(mags == 0, 1e-10, mags)
+    grid.point_data['magnitudes'] = mags_safe
+
+    # -- resolve coloring mode ------------------------------------------
+    if coloring == 'auto':
+        coloring = 'scalar' if scalar is not None else 'direction'
+
+    if coloring == 'scalar':
+        if scalar is None:
+            raise ValueError(
+                "coloring='scalar' requires a non-None scalar field")
+        color_array = 'scalars'
+        cmap = colormap
+    elif coloring == 'magnitude':
+        color_array = 'magnitudes'
+        cmap = colormap
+    elif coloring == 'direction':
+        # Single hemisphere mapping: fold vectors into the upper
+        # hemisphere (z >= 0), then encode the azimuth in [0, 1) for
+        # a cyclic colour wheel.  Antipodal directions map to the same
+        # colour.
+        dirs = vectors / mags_safe[:, np.newaxis]
+        dirs[dirs[:, 2] < 0] *= -1
+        azimuth = np.arctan2(dirs[:, 1], dirs[:, 0])
+        grid.point_data['direction'] = (azimuth + np.pi) / (2 * np.pi)
+        color_array = 'direction'
+        cmap = 'hsv'
+    else:
+        raise ValueError(
+            "unknown coloring {!r} "
+            "(expected: 'auto', 'scalar', 'direction', 'magnitude')"
+            .format(coloring))
+
+    plotter = pv.Plotter()
+    plotter.add_bounding_box(color='black')
+
+    # -- glyphs / lines -------------------------------------------------
+    if representation == 'arrow':
+        glyph = grid.glyph(orient='vectors', scale='magnitudes',
+                           factor=scale_factor, geom=pv.Arrow())
+        plotter.add_mesh(glyph, scalars=color_array, cmap=cmap)
+
+    elif representation == 'line':
+        pts = grid.points
+        ends = pts + vectors * scale_factor
+        all_pts = np.vstack([pts, ends])
+        n = len(pts)
+        # VTK line connectivity: [2, p0, p1, 2, p2, p3, ...]
+        conn = np.empty((n, 3), dtype=np.int64)
+        conn[:, 0] = 2
+        conn[:, 1] = np.arange(n)
+        conn[:, 2] = np.arange(n, 2 * n)
+        line_pd = pv.PolyData(all_pts, conn.ravel())
+        # Cell data gives uniform colour per segment.
+        line_pd.cell_data[color_array] = grid.point_data[color_array]
+        plotter.add_mesh(line_pd, scalars=color_array, cmap=cmap,
+                         render_lines_as_tubes=True, line_width=2)
+
+    else:
+        raise ValueError(
+            "unknown representation {!r} "
+            "(expected: 'arrow' or 'line')"
+            .format(representation))
+
+    # -- optional scalar overlay ---------------------------------------
+    if overlay is not None:
+        ov = np.asarray(overlay)
+        if ov.shape != x.shape:
+            raise ValueError(
+                "overlay must have the same shape as x, y, z")
+        og = pv.ImageData(dimensions=ov.shape)
+        og.point_data['scalars'] = ov.ravel(order='F')
+
+        if overlay_mode == 'iso':
+            level = (float(ov.max()) / 2.0
+                     if overlay_level is None else float(overlay_level))
+            iso = og.contour([level])
+            plotter.add_mesh(iso, color='white', opacity=0.5,
+                             style='wireframe')
+        elif overlay_mode == 'volume':
+            plotter.add_volume(og, cmap='viridis',
+                               opacity=[0.0, 0.1, 0.3, 0.5])
         else:
-            iso=mlab.pipeline.iso_surface(scalars,contours=[high_t])
+            raise ValueError(
+                "unknown overlay_mode {!r} "
+                "(expected: 'iso' or 'volume')"
+                .format(overlay_mode))
 
-    mlab.outline(color=(0,0,0))
-    mlab.show()
-    #~ return engine
-
-def create_engine():
-
-    from mayavi.core.api import Engine
-    from mayavi import mlab
-    engine = Engine()
-    engine.start()
-    mlab.figure(bgcolor=(1,1,1),engine=engine,size=(600,600))
-    return engine
+    plotter.show()
 
 
 class ImageSliceViewer3D:
