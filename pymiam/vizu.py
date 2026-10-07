@@ -315,7 +315,7 @@ def view_vector_field(
     # coloring).
     mags = np.linalg.norm(vectors, axis=1)
     mags_safe = np.where(mags == 0, 1e-10, mags)
-    
+
     # Autoscale vectors if requested (for line representation)
     if autoscale:
         mean_mag = np.mean(mags_safe[mags_safe > 1e-10])
@@ -326,7 +326,7 @@ def view_vector_field(
             # Recompute magnitudes after scaling
             mags = np.linalg.norm(vectors, axis=1)
             mags_safe = np.where(mags == 0, 1e-10, mags)
-    
+
     grid.point_data["magnitudes"] = mags_safe
 
     # -- resolve coloring mode ------------------------------------------
@@ -342,18 +342,13 @@ def view_vector_field(
         color_array = "magnitudes"
         cmap = colormap
     elif coloring == "direction":
-        # Single hemisphere mapping: fold vectors into the upper
-        # hemisphere (z >= 0). Use RGB mapping from normalized vector
-        # components for continuous color transitions. Antipodal directions
-        # map to the same colour.
         dirs = vectors / mags_safe[:, np.newaxis]
-        dirs[dirs[:, 2] < 0] *= -1
-        # Map normalized directions to RGB for continuous color space
-        # (dirs + 1) / 2 maps [-1, 1] to [0, 1]
-        rgb = (dirs + 1) / 2
+        # Absolute values ensure smooth antipodal invariance: |v| == |-v|
+        # RGB mapping: X -> Red, Y -> Green, Z -> Blue
+        rgb = np.abs(dirs)
         grid.point_data["direction_rgb"] = rgb
         color_array = "direction_rgb"
-        cmap = None  # Use RGB directly, no colormap
+        cmap = None
     else:
         raise ValueError(
             "unknown coloring {!r} " "(expected: 'auto', 'scalar', 'direction', 'magnitude')".format(coloring)
@@ -420,21 +415,6 @@ def view_vector_field(
                 show_scalar_bar=show_bar,
             )
 
-            # Add legend sphere for direction coloring
-            # if coloring == 'direction':
-            #     # Create a small sphere to show color mapping
-            #     sphere = pv.Sphere(radius=1.0, theta_resolution=30, phi_resolution=30)
-            #     points = sphere.points
-            #     directions = points / np.linalg.norm(points, axis=1)[:, np.newaxis]
-            #     dirs = directions.copy()
-            #     dirs[dirs[:, 2] < 0] *= -1
-            #     azimuth = np.arctan2(dirs[:, 1], dirs[:, 0])
-            #     sphere_direction = (azimuth + np.pi) / (2 * np.pi)
-            #     sphere.point_data['direction'] = sphere_direction
-
-            #     # Position sphere to the right of the data
-            #     sphere.translate((nx * 1.5, 0, 0), inplace=True)
-            #     plotter.add_mesh(sphere, scalars='direction', cmap='hsv', show_scalar_bar=False)
         else:
             print("Warning: all vectors have zero magnitude; nothing to draw.")
 
@@ -589,7 +569,7 @@ def view_field(
 
     mags = np.linalg.norm(vectors, axis=1)
     mags_safe = np.where(mags == 0, 1e-10, mags)
-    
+
     # Autoscale vectors if requested (for line representation)
     if autoscale:
         mean_mag = np.mean(mags_safe[mags_safe > 1e-10])
@@ -600,7 +580,7 @@ def view_field(
             # Recompute magnitudes after scaling
             mags = np.linalg.norm(vectors, axis=1)
             mags_safe = np.where(mags == 0, 1e-10, mags)
-    
+
     grid.point_data["magnitudes"] = mags_safe
 
     # -- resolve vector coloring ----------------------------------------
