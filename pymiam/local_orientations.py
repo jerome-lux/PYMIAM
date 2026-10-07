@@ -55,7 +55,7 @@ Design choices that constrain the implementation:
 import argparse
 import os
 import time
-
+import math
 import numpy as np
 from numba import njit, prange
 
@@ -66,9 +66,9 @@ from numba import njit, prange
 # The mode says ONLY which quantity is computed. The axis is always
 # chosen by `rank`, including for the geometric modes.
 MODE_CODES = {
-    "length": 0,       # mean half-distance along u_rank
-    "average": 1,      # Altendorf mean radius in the plane
-                       # perpendicular to u_rank
+    "length": 0,  # mean half-distance along u_rank
+    "average": 1,  # Altendorf mean radius in the plane
+    # perpendicular to u_rank
 }
 
 
@@ -77,14 +77,13 @@ def _check_mode(mode):
     try:
         return MODE_CODES[mode]
     except KeyError:
-        raise ValueError(
-            "unknown mode: {0!r} (expected: {1})".format(
-                mode, sorted(MODE_CODES)))
+        raise ValueError("unknown mode: {0!r} (expected: {1})".format(mode, sorted(MODE_CODES)))
 
 
 # ---------------------------------------------------------------------------
 # Direction set
 # ---------------------------------------------------------------------------
+
 
 def directions_endpoints(n):
     """Return the director vectors of a homogeneous discretization of
@@ -114,8 +113,7 @@ def directions_endpoints(n):
                     endpoints.append((xi, 1, xj))
                     endpoints.append((xi, -1, xj))
 
-    endpoints = [tuple(np.asarray(e) / np.sqrt(np.dot(np.asarray(e), np.asarray(e))))
-                 for e in endpoints]
+    endpoints = [tuple(np.asarray(e) / np.sqrt(np.dot(np.asarray(e), np.asarray(e)))) for e in endpoints]
 
     return endpoints
 
@@ -124,6 +122,7 @@ def angle_projection(i, n):
     """Angular projection of the index i onto [-1, 1] for a cut into
     2n+1 points."""
     from numpy import tan, pi
+
     if i >= n:
         return tan((i - n) * pi / float(4 * n))
     else:
@@ -133,6 +132,7 @@ def angle_projection(i, n):
 # ---------------------------------------------------------------------------
 # Orientation tensor (NumPy version, used outside the kernel)
 # ---------------------------------------------------------------------------
+
 
 def orientation_tensor(data):
     """Compute the local orientation tensor from the N vectors contained in data (shape Nx3)
@@ -169,8 +169,107 @@ def orientation_tensor(data):
 # Half-chord march -- the ONLY march kernel of the module
 # ---------------------------------------------------------------------------
 
+
 @njit(inline="always", cache=True, error_model="numpy")
 def _march_half_chords(img, ox, oy, oz, vx, vy, vz, limit):
+    """
+    March step by step along +v then -v from the voxel (ox, oy, oz)
+    and return the pair (half-chord in +v, half-chord in -v)
+
+    This is the only march primitive of the module:
+        `compute_half_chords` (n directions) and `compute_segment_length`
+        (one vector) are just calls to this function -- the latter is the
+        n=1 case of the former.
+
+        Parameters
+        ----------
+        img : 3-D ndarray
+            background = 0, object > 0.
+        ox, oy, oz : float
+            starting position (the voxel itself).
+        vx, vy, vz : float
+            unit direction.
+        limit : float
+            maximum march distance. If 0, replaced by max(img.shape).
+
+        Two deliberate deviations from a naive implementation:
+          * the geometry runs in float64, like the whole module;
+          * a read outside the image counts as background (0): the march
+            is bounded, and a truncated half-chord must not read
+            uninitialized memory.
+
+    """
+    nx, ny, nz = img.shape
+
+    if limit <= 0.0:
+        limit = float(max(nx, ny, nz))
+
+    dx = vx * limit
+    dy = vy * limit
+    dz = vz * limit
+
+    amax = abs(dx)
+    if abs(dy) > amax:
+        amax = abs(dy)
+    if abs(dz) > amax:
+        amax = abs(dz)
+
+    nstep = int(math.floor(amax + 0.5))
+    if nstep < 1:
+        nstep = 1
+
+    dist0 = 0.0
+    dist1 = 0.0
+
+    # Longueur réelle d'un pas le long du vecteur direction
+    step_len = math.sqrt(dx * dx + dy * dy + dz * dz) / nstep
+
+    for l in range(2):
+        sign = 1.0 if l == 0 else -1.0
+        stx = dx * sign / nstep
+        sty = dy * sign / nstep
+        stz = dz * sign / nstep
+
+        p0 = ox
+        p1 = oy
+        p2 = oz
+        end = 0
+        dist = 0.0
+
+        for s in range(nstep):
+            p0 += stx
+            p1 += sty
+            p2 += stz
+
+            # Correction : math.floor évite le bug de truncation vers zéro (int(-0.2) -> -1)
+            ii = int(math.floor(p0))
+            jj = int(math.floor(p1))
+            kk = int(math.floor(p2))
+
+            if ii < 0 or ii >= nx or jj < 0 or jj >= ny or kk < 0 or kk >= nz:
+                value = 0
+            else:
+                value = img[ii, jj, kk]
+
+            if value < 1:
+                end = 1
+                # Distance = s pas complets + 0.5 pas pour la frontière
+                dist = (s + 0.5) * step_len
+                break
+
+        if end == 0:
+            dist = nstep * step_len
+
+        if l == 0:
+            dist0 = dist
+        else:
+            dist1 = dist
+
+    return dist0, dist1
+
+
+@njit(inline="always", cache=True, error_model="numpy")
+def _march_half_chords_deprec(img, ox, oy, oz, vx, vy, vz, limit):
     """March step by step along +v then -v from the voxel (ox, oy, oz)
     and return the pair (half-chord in +v, half-chord in -v).
 
@@ -265,8 +364,7 @@ def _march_half_chords(img, ox, oy, oz, vx, vy, vz, limit):
                 b0 = p0 - t0
                 b1 = p1 - t1
                 b2 = p2 - t2
-                dist = np.sqrt(a0 * a0 + a1 * a1 + a2 * a2) \
-                    + np.sqrt(b0 * b0 + b1 * b1 + b2 * b2) / 2.0
+                dist = np.sqrt(a0 * a0 + a1 * a1 + a2 * a2) + np.sqrt(b0 * b0 + b1 * b1 + b2 * b2) / 2.0
                 break
 
             t0 = p0
@@ -302,9 +400,7 @@ def _half_chords_at(img, ox, oy, oz, vectors, limit):
     hc = np.zeros((2 * n, 3), dtype=np.float64)
 
     for k in range(n):
-        d0, d1 = _march_half_chords(img, ox, oy, oz,
-                                    vectors[k, 0], vectors[k, 1], vectors[k, 2],
-                                    limit)
+        d0, d1 = _march_half_chords(img, ox, oy, oz, vectors[k, 0], vectors[k, 1], vectors[k, 2], limit)
         half = (d0 + d1) / 2.0
         vx = vectors[k, 0]
         vy = vectors[k, 1]
@@ -421,9 +517,9 @@ def _average_radius(hc, vectors, vx, vy, vz, avg):
 # Kernel 1: orientation field, one voxel per prange iteration
 # ---------------------------------------------------------------------------
 
+
 @njit(inline="always", cache=True, error_model="numpy")
-def _orientation_impl(img, vectors, coords, rank, mode_code, limit_hc,
-                      limit_seg, x, y, z, scalars):
+def _orientation_impl(img, vectors, coords, rank, mode_code, limit_hc, limit_seg, x, y, z, scalars):
     """march the endpoints -> tensor -> diagonalization -> the vector of
     rank `rank` -> the scalar of `mode_code` -> write x/y/z/scalars,
     with no intermediate array allocated by Python.
@@ -454,10 +550,10 @@ def _orientation_impl(img, vectors, coords, rank, mode_code, limit_hc,
         vz = eigenvec[2, rank]
 
         d = 0.0
-        if mode_code == 0:      # 'length': half-distance along u_rank
+        if mode_code == 0:  # 'length': half-distance along u_rank
             l1, l2 = _march_half_chords(img, ox, oy, oz, vx, vy, vz, limit_seg)
             d = (l1 + l2) / 2.0
-        else:                   # 'average': Altendorf radius in the
+        else:  # 'average': Altendorf radius in the
             #                    plane perpendicular to u_rank
             d = _average_radius(hc, vectors, vx, vy, vz, 1)
 
@@ -472,26 +568,20 @@ def _orientation_impl(img, vectors, coords, rank, mode_code, limit_hc,
         scalars[ci, cj, ck] = np.float64(d)
 
 
-def _orientation_kernel_parallel(img, vectors, coords, rank, mode_code,
-                               limit_hc, limit_seg, x, y, z, scalars):
-    _orientation_impl(img, vectors, coords, rank, mode_code, limit_hc,
-                      limit_seg, x, y, z, scalars)
+def _orientation_kernel_parallel(img, vectors, coords, rank, mode_code, limit_hc, limit_seg, x, y, z, scalars):
+    _orientation_impl(img, vectors, coords, rank, mode_code, limit_hc, limit_seg, x, y, z, scalars)
 
 
-def _orientation_kernel_serial(img, vectors, coords, rank, mode_code,
-                             limit_hc, limit_seg, x, y, z, scalars):
-    _orientation_impl(img, vectors, coords, rank, mode_code, limit_hc,
-                      limit_seg, x, y, z, scalars)
+def _orientation_kernel_serial(img, vectors, coords, rank, mode_code, limit_hc, limit_seg, x, y, z, scalars):
+    _orientation_impl(img, vectors, coords, rank, mode_code, limit_hc, limit_seg, x, y, z, scalars)
 
 
 # Two distinct Python functions, not a simple `parallel` flag passed
 # to njit(): the numba cache index key does not contain the compile
 # options, and the function name is what keeps them apart. Measured:
 # parallel 0.0886 s / serial 0.7716 s on 100^3 at n_dir=2, i.e. 8.71x.
-_orientation_parallel = njit(parallel=True, cache=True, fastmath=False,
-                             nogil=True)(_orientation_kernel_parallel)
-_orientation_serial = njit(parallel=False, cache=True, fastmath=False,
-                           nogil=True)(_orientation_kernel_serial)
+_orientation_parallel = njit(parallel=True, cache=True, fastmath=False, nogil=True)(_orientation_kernel_parallel)
+_orientation_serial = njit(parallel=False, cache=True, fastmath=False, nogil=True)(_orientation_kernel_serial)
 
 del _orientation_kernel_parallel
 del _orientation_kernel_serial
@@ -518,6 +608,7 @@ del _orientation_kernel_serial
 # Cost: +3 float64 volumes (x1/y1/z1), 24 MB at 100^3 but 3 GB at
 # 512^3. That is the price of reproducibility. See docs/API.md
 # section 4.
+
 
 @njit(inline="always", cache=True, error_model="numpy")
 def _smooth_field_impl(img, coords, smoothsize, x0, y0, z0, x1, y1, z1, scalars0=None):
@@ -601,8 +692,7 @@ def _smooth_field_impl(img, coords, smoothsize, x0, y0, z0, x1, y1, z1, scalars0
 
 
 @njit(inline="always", cache=True, error_model="numpy")
-def _smooth_scalar_impl(img, vectors, coords, mode_code, limit_hc,
-                        limit_seg, x, y, z, scalars):
+def _smooth_scalar_impl(img, vectors, coords, mode_code, limit_hc, limit_seg, x, y, z, scalars):
     """Stage 2 of smoothing: the `mode_code` scalar, on the smoothed
     vector.
 
@@ -625,13 +715,11 @@ def _smooth_scalar_impl(img, vectors, coords, mode_code, limit_hc,
         vy = np.float64(y[ci, cj, ck])
         vz = np.float64(z[ci, cj, ck])
 
-        if mode_code == 0:      # 'length'
-            l1, l2 = _march_half_chords(img, float(ci), float(cj), float(ck),
-                                        vx, vy, vz, limit_seg)
+        if mode_code == 0:  # 'length'
+            l1, l2 = _march_half_chords(img, float(ci), float(cj), float(ck), vx, vy, vz, limit_seg)
             dist = (l1 + l2) / 2.0
-        else:                   # 'average'
-            hc = _half_chords_at(img, float(ci), float(cj), float(ck),
-                                 vectors, limit_hc)
+        else:  # 'average'
+            hc = _half_chords_at(img, float(ci), float(cj), float(ck), vectors, limit_hc)
             dist = _average_radius(hc, vectors, vx, vy, vz, 1)
 
         scalars[ci, cj, ck] = np.float64(dist)
@@ -664,26 +752,18 @@ def _smooth_field_serial(img, coords, smoothsize, x0, y0, z0, x1, y1, z1, scalar
     _smooth_field_impl(img, coords, smoothsize, x0, y0, z0, x1, y1, z1, scalars0)
 
 
-def _smooth_scalar_parallel(img, vectors, coords, mode_code, limit_hc,
-                          limit_seg, x, y, z, scalars):
-    _smooth_scalar_impl(img, vectors, coords, mode_code, limit_hc,
-                        limit_seg, x, y, z, scalars)
+def _smooth_scalar_parallel(img, vectors, coords, mode_code, limit_hc, limit_seg, x, y, z, scalars):
+    _smooth_scalar_impl(img, vectors, coords, mode_code, limit_hc, limit_seg, x, y, z, scalars)
 
 
-def _smooth_scalar_serial(img, vectors, coords, mode_code, limit_hc,
-                          limit_seg, x, y, z, scalars):
-    _smooth_scalar_impl(img, vectors, coords, mode_code, limit_hc,
-                        limit_seg, x, y, z, scalars)
+def _smooth_scalar_serial(img, vectors, coords, mode_code, limit_hc, limit_seg, x, y, z, scalars):
+    _smooth_scalar_impl(img, vectors, coords, mode_code, limit_hc, limit_seg, x, y, z, scalars)
 
 
-_smooth_field_par = njit(parallel=True, cache=True, fastmath=False,
-                         nogil=True)(_smooth_field_parallel)
-_smooth_field_ser = njit(parallel=False, cache=True, fastmath=False,
-                         nogil=True)(_smooth_field_serial)
-_smooth_scalar_par = njit(parallel=True, cache=True, fastmath=False,
-                          nogil=True)(_smooth_scalar_parallel)
-_smooth_scalar_ser = njit(parallel=False, cache=True, fastmath=False,
-                          nogil=True)(_smooth_scalar_serial)
+_smooth_field_par = njit(parallel=True, cache=True, fastmath=False, nogil=True)(_smooth_field_parallel)
+_smooth_field_ser = njit(parallel=False, cache=True, fastmath=False, nogil=True)(_smooth_field_serial)
+_smooth_scalar_par = njit(parallel=True, cache=True, fastmath=False, nogil=True)(_smooth_scalar_parallel)
+_smooth_scalar_ser = njit(parallel=False, cache=True, fastmath=False, nogil=True)(_smooth_scalar_serial)
 
 del _smooth_field_parallel
 del _smooth_field_serial
@@ -699,6 +779,7 @@ del _smooth_scalar_serial
 # is a function of the tensor itself, not of a direction: no
 # smoothing, which acts on the vector field only.
 
+
 @njit(inline="always", cache=True, error_model="numpy")
 def _anisotropy_impl(img, vectors, coords, limit_hc, out):
     """Anisotropy (lambda_max - lambda_mid) / (lambda_max +
@@ -709,11 +790,9 @@ def _anisotropy_impl(img, vectors, coords, limit_hc, out):
         ci = coords[c, 0]
         cj = coords[c, 1]
         ck = coords[c, 2]
-        hc = _half_chords_at(img, float(ci), float(cj), float(ck),
-                             vectors, limit_hc)
+        hc = _half_chords_at(img, float(ci), float(cj), float(ck), vectors, limit_hc)
         eigenval, eigenvec = _tensor_and_eigh(hc)
-        out[ci, cj, ck] = np.float64(
-            (eigenval[2] - eigenval[1]) / (eigenval[2] + eigenval[1]))
+        out[ci, cj, ck] = np.float64((eigenval[2] - eigenval[1]) / (eigenval[2] + eigenval[1]))
 
 
 def _anisotropy_kernel_parallel(img, vectors, coords, limit_hc, out):
@@ -724,10 +803,8 @@ def _anisotropy_kernel_serial(img, vectors, coords, limit_hc, out):
     _anisotropy_impl(img, vectors, coords, limit_hc, out)
 
 
-_anisotropy_parallel = njit(parallel=True, cache=True, fastmath=False,
-                            nogil=True)(_anisotropy_kernel_parallel)
-_anisotropy_serial = njit(parallel=False, cache=True, fastmath=False,
-                          nogil=True)(_anisotropy_kernel_serial)
+_anisotropy_parallel = njit(parallel=True, cache=True, fastmath=False, nogil=True)(_anisotropy_kernel_parallel)
+_anisotropy_serial = njit(parallel=False, cache=True, fastmath=False, nogil=True)(_anisotropy_kernel_serial)
 
 del _anisotropy_kernel_parallel
 del _anisotropy_kernel_serial
@@ -744,8 +821,7 @@ def _eigen_impl(img, vectors, coords, limit_hc, eigenvals, eigenvecs):
         ci = coords[c, 0]
         cj = coords[c, 1]
         ck = coords[c, 2]
-        hc = _half_chords_at(img, float(ci), float(cj), float(ck),
-                             vectors, limit_hc)
+        hc = _half_chords_at(img, float(ci), float(cj), float(ck), vectors, limit_hc)
         eigenval, eigenvec = _tensor_and_eigh(hc)
         for k in range(3):
             eigenvals[k, ci, cj, ck] = np.float64(eigenval[k])
@@ -754,20 +830,16 @@ def _eigen_impl(img, vectors, coords, limit_hc, eigenvals, eigenvecs):
             eigenvecs[k, 2, ci, cj, ck] = np.float64(eigenvec[2, k])
 
 
-def _eigen_kernel_parallel(img, vectors, coords, limit_hc, eigenvals,
-                           eigenvecs):
+def _eigen_kernel_parallel(img, vectors, coords, limit_hc, eigenvals, eigenvecs):
     _eigen_impl(img, vectors, coords, limit_hc, eigenvals, eigenvecs)
 
 
-def _eigen_kernel_serial(img, vectors, coords, limit_hc, eigenvals,
-                         eigenvecs):
+def _eigen_kernel_serial(img, vectors, coords, limit_hc, eigenvals, eigenvecs):
     _eigen_impl(img, vectors, coords, limit_hc, eigenvals, eigenvecs)
 
 
-_eigen_parallel = njit(parallel=True, cache=True, fastmath=False,
-                       nogil=True)(_eigen_kernel_parallel)
-_eigen_serial = njit(parallel=False, cache=True, fastmath=False,
-                     nogil=True)(_eigen_kernel_serial)
+_eigen_parallel = njit(parallel=True, cache=True, fastmath=False, nogil=True)(_eigen_kernel_parallel)
+_eigen_serial = njit(parallel=False, cache=True, fastmath=False, nogil=True)(_eigen_kernel_serial)
 
 del _eigen_kernel_parallel
 del _eigen_kernel_serial
@@ -776,6 +848,7 @@ del _eigen_kernel_serial
 # ---------------------------------------------------------------------------
 # Public helpers (outside the frozen API, but stable and documented)
 # ---------------------------------------------------------------------------
+
 
 def compute_half_chords(coords, img, vectors, limit=0.0):
     """Half-chords for one voxel and one set of directions.
@@ -788,10 +861,14 @@ def compute_half_chords(coords, img, vectors, limit=0.0):
     limit : 0. -> max(img.shape)
     """
     c = np.asarray(coords, dtype=np.int64).reshape(3)
-    return _half_chords_at(np.ascontiguousarray(img),
-                           float(c[0]), float(c[1]), float(c[2]),
-                           np.ascontiguousarray(vectors, dtype=np.float64),
-                           float(limit))
+    return _half_chords_at(
+        np.ascontiguousarray(img),
+        float(c[0]),
+        float(c[1]),
+        float(c[2]),
+        np.ascontiguousarray(vectors, dtype=np.float64),
+        float(limit),
+    )
 
 
 def compute_segment_length(img, vector, coords, limit=0.0):
@@ -802,10 +879,16 @@ def compute_segment_length(img, vector, coords, limit=0.0):
     """
     c = np.asarray(coords, dtype=np.int64).reshape(3)
     v = np.ascontiguousarray(vector, dtype=np.float64).reshape(3)
-    return _march_half_chords(np.ascontiguousarray(img),
-                              float(c[0]), float(c[1]), float(c[2]),
-                              float(v[0]), float(v[1]), float(v[2]),
-                              float(limit))
+    return _march_half_chords(
+        np.ascontiguousarray(img),
+        float(c[0]),
+        float(c[1]),
+        float(c[2]),
+        float(v[0]),
+        float(v[1]),
+        float(v[2]),
+        float(limit),
+    )
 
 
 def _resolve_coords(img, list_of_coords):
@@ -822,26 +905,22 @@ def _resolve_coords(img, list_of_coords):
         if list_of_coords != "auto":
             raise ValueError(
                 'list_of_coords: only the string "auto" is accepted, '
-                'it means "every voxel of the object" (got: {0!r})'.format(
-                    list_of_coords))
+                'it means "every voxel of the object" (got: {0!r})'.format(list_of_coords)
+            )
         list_of_coords = None
 
     if list_of_coords is None:
-        return np.ascontiguousarray(
-            np.array(np.where(img > 0), dtype=np.int64).T)
+        return np.ascontiguousarray(np.array(np.where(img > 0), dtype=np.int64).T)
     if not isinstance(list_of_coords, np.ndarray):
         list_of_coords = list(list_of_coords)  # generators accepted
-    return np.ascontiguousarray(
-        np.asarray(list_of_coords, dtype=np.int64).reshape(-1, 3))
+    return np.ascontiguousarray(np.asarray(list_of_coords, dtype=np.int64).reshape(-1, 3))
 
 
 def _check_dtype(dtype):
     """Validate the storage `dtype` (float32 or float64)."""
     dtype = np.dtype(dtype)
     if dtype not in (np.dtype(np.float32), np.dtype(np.float64)):
-        raise ValueError(
-            "dtype must be np.float32 (default) or np.float64 (got: "
-            "{0!r})".format(dtype))
+        raise ValueError("dtype must be np.float32 (default) or np.float64 (got: " "{0!r})".format(dtype))
     return dtype
 
 
@@ -855,18 +934,31 @@ def _check_img(img):
 
 def _n_dir_warning(n_dir):
     if n_dir > 2:
-        print("High number of tested directions to compute the directed "
-              "distance transform. It may take a long time to run!!")
+        print(
+            "High number of tested directions to compute the directed "
+            "distance transform. It may take a long time to run!!"
+        )
 
 
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
 
-def local_orientation_field(img, list_of_coords=None, rank=2,
-                            mode="length", n_dir=2, smooth=False,
-                            smoothsize=1, parallel=True, smooth_iter=1,
-                            smooth_weighted=False, dtype=np.float32, **kwargs):
+
+def local_orientation_field(
+    img,
+    list_of_coords=None,
+    rank=2,
+    mode="length",
+    n_dir=2,
+    smooth=False,
+    smoothsize=1,
+    parallel=True,
+    smooth_iter=1,
+    smooth_weighted=False,
+    dtype=np.float32,
+    **kwargs
+):
     """Local orientation field.
 
     For every voxel of `list_of_coords`, march along the `n_dir`
@@ -952,7 +1044,8 @@ def local_orientation_field(img, list_of_coords=None, rank=2,
             "local_orientation_field() got an unexpected argument: {0}. "
             "Accepted parameters: img, list_of_coords, rank, mode, n_dir, "
             "smooth, smoothsize, parallel, smooth_iter, smooth_weighted, dtype.".format(
-                ", ".join(sorted(repr(k) for k in kwargs)))
+                ", ".join(sorted(repr(k) for k in kwargs))
+            )
         )
 
     mode_code = _check_mode(mode)
@@ -962,14 +1055,12 @@ def local_orientation_field(img, list_of_coords=None, rank=2,
     if smooth:
         smooth_iter = int(smooth_iter)
         if smooth_iter < 1:
-            raise ValueError("smooth_iter must be >= 1 (got: {0!r})".format(
-                smooth_iter))
+            raise ValueError("smooth_iter must be >= 1 (got: {0!r})".format(smooth_iter))
 
     img = _check_img(img)
     _n_dir_warning(n_dir)
 
-    vectors = np.ascontiguousarray(
-        np.asarray(directions_endpoints(n_dir), dtype=np.float64))
+    vectors = np.ascontiguousarray(np.asarray(directions_endpoints(n_dir), dtype=np.float64))
     coords = _resolve_coords(img, list_of_coords)
 
     print("{0} pixels to process".format(coords.shape[0]))
@@ -985,23 +1076,27 @@ def local_orientation_field(img, list_of_coords=None, rank=2,
     limit_seg = 0.0
 
     field = _orientation_parallel if parallel else _orientation_serial
-    field(img, vectors, coords, rank, mode_code, limit_hc, limit_seg,
-          x, y, z, scalars)
+    field(img, vectors, coords, rank, mode_code, limit_hc, limit_seg, x, y, z, scalars)
 
     name = {0: "minor axis", 1: "major axis", 2: "local orientation"}
-    print(mode, " and ", name[rank], "field computed in ",
-          time.time() - t0, "s (storage", np.dtype(dtype).name,
-          ", float64 arithmetic)")
+    print(
+        mode,
+        " and ",
+        name[rank],
+        "field computed in ",
+        time.time() - t0,
+        "s (storage",
+        np.dtype(dtype).name,
+        ", float64 arithmetic)",
+    )
 
     if smooth:
         t1 = time.time()
         print("Smoothing")
         if smooth_weighted:
-            print("  geometric mode (", mode,
-                  "): scalar recomputed on the smoothed direction, weighted smoothing")
+            print("  geometric mode (", mode, "): scalar recomputed on the smoothed direction, weighted smoothing")
         else:
-            print("  geometric mode (", mode,
-                  "): scalar recomputed on the smoothed direction")
+            print("  geometric mode (", mode, "): scalar recomputed on the smoothed direction")
 
         # Assumed cost: +3 volumes of storage. float64 -> 56 bytes per
         # voxel at the peak, float32 -> 28. At 512^3: 7.5 GB -> 3.75 GB.
@@ -1021,30 +1116,24 @@ def local_orientation_field(img, list_of_coords=None, rank=2,
         dst_x, dst_y, dst_z = x1, y1, z1
         for it in range(smooth_iter):
             if it % 2 == 1:
-                src_x, src_y, src_z, dst_x, dst_y, dst_z = (
-                    dst_x, dst_y, dst_z, src_x, src_y, src_z)
+                src_x, src_y, src_z, dst_x, dst_y, dst_z = (dst_x, dst_y, dst_z, src_x, src_y, src_z)
             if smooth_weighted:
-                field_fn(img, coords, smoothsize, src_x, src_y, src_z,
-                         dst_x, dst_y, dst_z, scalars)
+                field_fn(img, coords, smoothsize, src_x, src_y, src_z, dst_x, dst_y, dst_z, scalars)
             else:
-                field_fn(img, coords, smoothsize, src_x, src_y, src_z,
-                         dst_x, dst_y, dst_z)
+                field_fn(img, coords, smoothsize, src_x, src_y, src_z, dst_x, dst_y, dst_z)
 
         # After the loop the smoothed field is in `dst_*` whatever the
         # number of turns (parity decides the buffer, not the result).
-        scalar_fn(img, vectors, coords, mode_code, limit_hc, limit_seg,
-                  dst_x, dst_y, dst_z, scalars)
+        scalar_fn(img, vectors, coords, mode_code, limit_hc, limit_seg, dst_x, dst_y, dst_z, scalars)
         x, y, z = dst_x, dst_y, dst_z
 
-        print(" finished in ", time.time() - t1, "s (", smooth_iter,
-              "field pass(es))")
+        print(" finished in ", time.time() - t1, "s (", smooth_iter, "field pass(es))")
 
     print("Total computation time :", time.time() - t0)
     return x, y, z, scalars
 
 
-def anisotropy_field(img, list_of_coords=None, n_dir=2, parallel=True,
-                     dtype=np.float32, **kwargs):
+def anisotropy_field(img, list_of_coords=None, n_dir=2, parallel=True, dtype=np.float32, **kwargs):
     """Anisotropy map of the local orientation tensor.
 
     For every voxel of `list_of_coords`: march the `n_dir`
@@ -1089,8 +1178,7 @@ def anisotropy_field(img, list_of_coords=None, n_dir=2, parallel=True,
     img = _check_img(img)
     _n_dir_warning(n_dir)
 
-    vectors = np.ascontiguousarray(
-        np.asarray(directions_endpoints(n_dir), dtype=np.float64))
+    vectors = np.ascontiguousarray(np.asarray(directions_endpoints(n_dir), dtype=np.float64))
     coords = _resolve_coords(img, list_of_coords)
 
     print("{0} pixels to process".format(coords.shape[0]))
@@ -1101,13 +1189,13 @@ def anisotropy_field(img, list_of_coords=None, n_dir=2, parallel=True,
     field = _anisotropy_parallel if parallel else _anisotropy_serial
     field(img, vectors, coords, limit_hc, out)
 
-    print("anisotropy field computed in ", time.time() - t0,
-          "s (storage", np.dtype(dtype).name, ", float64 arithmetic)")
+    print(
+        "anisotropy field computed in ", time.time() - t0, "s (storage", np.dtype(dtype).name, ", float64 arithmetic)"
+    )
     return out
 
 
-def eigen_orientation_field(img, list_of_coords=None, n_dir=2,
-                            parallel=True, dtype=np.float32, **kwargs):
+def eigen_orientation_field(img, list_of_coords=None, n_dir=2, parallel=True, dtype=np.float32, **kwargs):
     """Eigensystem of the local orientation tensor.
 
     For every voxel of `list_of_coords`: march the `n_dir`
@@ -1150,8 +1238,7 @@ def eigen_orientation_field(img, list_of_coords=None, n_dir=2,
     img = _check_img(img)
     _n_dir_warning(n_dir)
 
-    vectors = np.ascontiguousarray(
-        np.asarray(directions_endpoints(n_dir), dtype=np.float64))
+    vectors = np.ascontiguousarray(np.asarray(directions_endpoints(n_dir), dtype=np.float64))
     coords = _resolve_coords(img, list_of_coords)
 
     print("{0} pixels to process".format(coords.shape[0]))
@@ -1163,8 +1250,9 @@ def eigen_orientation_field(img, list_of_coords=None, n_dir=2,
     field = _eigen_parallel if parallel else _eigen_serial
     field(img, vectors, coords, limit_hc, eigenvals, eigenvecs)
 
-    print("eigensystem field computed in ", time.time() - t0,
-          "s (storage", np.dtype(dtype).name, ", float64 arithmetic)")
+    print(
+        "eigensystem field computed in ", time.time() - t0, "s (storage", np.dtype(dtype).name, ", float64 arithmetic)"
+    )
     return eigenvals, eigenvecs
 
 
@@ -1172,42 +1260,70 @@ def eigen_orientation_field(img, list_of_coords=None, n_dir=2,
 # CLI
 # ---------------------------------------------------------------------------
 
+
 def build_parser():
     """Build the argument parser. Called by `main()` only: at module
     level, `parse_args()` made the file unimportable."""
-    parser = argparse.ArgumentParser(description="Compute Local Directions",
-                                     fromfile_prefix_chars="@")
-    parser.add_argument("-i", "--input", dest="input", default=None,
-                        help="input binary filename (.vtk, .vti, .h5, .hdf5, .npy)")
-    parser.add_argument("-o", "--output", dest="output", default=None,
-                        help="output filename (.vtk, .vti, .h5, .hdf5, .npy). "
-                             "Default: the input with the .vtk extension")
-    parser.add_argument("--rank", dest="rank", default=2, type=int,
-                        help="rank of the eigenvalue/eigenvector (0: minor axis, 1: major axis, 2: main orientation)")
-    parser.add_argument("-n", "--ndir", dest="ndir", type=int, default=2,
-                        help="number of directions is [(2*n+1)^3-(2*n-1)^3]/2. Ex: n=1: 13 directions, n=2: 49 directions (default)")
-    parser.add_argument("-v", "--view", dest="view", action="store_true",
-                        help="view the vector image")
-    parser.add_argument("--box", dest="box", nargs=6, type=int,
-                        help="6 coordinates of the sub-volume")
-    parser.add_argument("--mode", dest="mode", default="length",
-                        choices=["average", "length"],
-                        help=("scalar written to `scalars`; the axis is "
-                              "chosen by --rank, for both modes:\n"
-                              "-'length': mean half-distance along the "
-                              "eigenvector of rank --rank\n"
-                              "-'average': Altendorf et al. 2009 mean "
-                              "radius, the half-chord projected on the "
-                              "plane perpendicular to that same "
-                              "eigenvector"))
-    parser.add_argument("--smooth", dest="smooth", action="store_true",
-                        help="smooth the vector field")
-    parser.add_argument("--smoothsize", dest="smoothsize", default=1, type=int,
-                        help="size of the smoothing filter radius. Default 1 (i.e 3x3x3)")
-    parser.add_argument("--nometa", dest="nometa", action="store_true",
-                        help="do not write the companion .json file (by "
-                             "default it is written, and it is what makes "
-                             "the result interpretable)")
+    parser = argparse.ArgumentParser(description="Compute Local Directions", fromfile_prefix_chars="@")
+    parser.add_argument(
+        "-i", "--input", dest="input", default=None, help="input binary filename (.vtk, .vti, .h5, .hdf5, .npy)"
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        dest="output",
+        default=None,
+        help="output filename (.vtk, .vti, .h5, .hdf5, .npy). " "Default: the input with the .vtk extension",
+    )
+    parser.add_argument(
+        "--rank",
+        dest="rank",
+        default=2,
+        type=int,
+        help="rank of the eigenvalue/eigenvector (0: minor axis, 1: major axis, 2: main orientation)",
+    )
+    parser.add_argument(
+        "-n",
+        "--ndir",
+        dest="ndir",
+        type=int,
+        default=2,
+        help="number of directions is [(2*n+1)^3-(2*n-1)^3]/2. Ex: n=1: 13 directions, n=2: 49 directions (default)",
+    )
+    parser.add_argument("-v", "--view", dest="view", action="store_true", help="view the vector image")
+    parser.add_argument("--box", dest="box", nargs=6, type=int, help="6 coordinates of the sub-volume")
+    parser.add_argument(
+        "--mode",
+        dest="mode",
+        default="length",
+        choices=["average", "length"],
+        help=(
+            "scalar written to `scalars`; the axis is "
+            "chosen by --rank, for both modes:\n"
+            "-'length': mean half-distance along the "
+            "eigenvector of rank --rank\n"
+            "-'average': Altendorf et al. 2009 mean "
+            "radius, the half-chord projected on the "
+            "plane perpendicular to that same "
+            "eigenvector"
+        ),
+    )
+    parser.add_argument("--smooth", dest="smooth", action="store_true", help="smooth the vector field")
+    parser.add_argument(
+        "--smoothsize",
+        dest="smoothsize",
+        default=1,
+        type=int,
+        help="size of the smoothing filter radius. Default 1 (i.e 3x3x3)",
+    )
+    parser.add_argument(
+        "--nometa",
+        dest="nometa",
+        action="store_true",
+        help="do not write the companion .json file (by "
+        "default it is written, and it is what makes "
+        "the result interpretable)",
+    )
     return parser
 
 
@@ -1276,47 +1392,45 @@ def check_options(options):
     from pymiam import io as _io
 
     _require(options.input is not None, "--input/-i is mandatory")
-    _require(os.path.isfile(options.input),
-             "input file not found: {0!r}".format(options.input))
+    _require(os.path.isfile(options.input), "input file not found: {0!r}".format(options.input))
     ext_in = os.path.splitext(options.input)[1].lower()
-    _require(ext_in in _io.SUPPORTED_EXTENSIONS,
-             "unrecognized input extension: {0!r} (file {1!r}). "
-             "Accepted extensions: {2}".format(
-                 ext_in, options.input,
-                 ", ".join(_io.SUPPORTED_EXTENSIONS)))
+    _require(
+        ext_in in _io.SUPPORTED_EXTENSIONS,
+        "unrecognized input extension: {0!r} (file {1!r}). "
+        "Accepted extensions: {2}".format(ext_in, options.input, ", ".join(_io.SUPPORTED_EXTENSIONS)),
+    )
     if options.output is not None:
         ext_out = os.path.splitext(options.output)[1].lower()
-        _require(ext_out in _io.SUPPORTED_EXTENSIONS,
-                 "unrecognized output extension: {0!r}. Accepted "
-                 "extensions: {1}".format(
-                     ext_out, ", ".join(_io.SUPPORTED_EXTENSIONS)))
+        _require(
+            ext_out in _io.SUPPORTED_EXTENSIONS,
+            "unrecognized output extension: {0!r}. Accepted "
+            "extensions: {1}".format(ext_out, ", ".join(_io.SUPPORTED_EXTENSIONS)),
+        )
         # The name comes from the user, so vtk can fail silently
         # (`Unable to open file`) on a forbidden character. Say it
         # now rather than on read, after the computation.
         illegal, drive = illegal_output_chars(options.output)
-        _require(not illegal,
-                 "output name {0!r}: forbidden character(s) under "
-                 "Windows {1}. Use '_'.".format(options.output, illegal))
+        _require(
+            not illegal,
+            "output name {0!r}: forbidden character(s) under " "Windows {1}. Use '_'.".format(options.output, illegal),
+        )
         here = os.path.splitdrive(os.getcwd())[0].rstrip(":").upper()
-        _require(not drive or drive.rstrip(":").upper() == here,
-                 "output name {0!r}: relative path to drive {1!r} not "
-                 "supported, the output is written on drive {2!r}".format(
-                     options.output, drive, here))
-    _require(options.rank in (0, 1, 2),
-             "--rank must be 0, 1 or 2 (got: {0!r})".format(options.rank))
-    _require(options.ndir >= 1,
-             "--ndir must be >= 1 (got: {0!r})".format(options.ndir))
-    _require(options.smoothsize >= 0,
-             "--smoothsize must be >= 0 (got: {0!r})".format(
-                 options.smoothsize))
-    _require(options.mode in MODE_CODES,
-             "--mode must be one of {0} (got: {1!r})".format(
-                 sorted(MODE_CODES), options.mode))
+        _require(
+            not drive or drive.rstrip(":").upper() == here,
+            "output name {0!r}: relative path to drive {1!r} not "
+            "supported, the output is written on drive {2!r}".format(options.output, drive, here),
+        )
+    _require(options.rank in (0, 1, 2), "--rank must be 0, 1 or 2 (got: {0!r})".format(options.rank))
+    _require(options.ndir >= 1, "--ndir must be >= 1 (got: {0!r})".format(options.ndir))
+    _require(options.smoothsize >= 0, "--smoothsize must be >= 0 (got: {0!r})".format(options.smoothsize))
+    _require(
+        options.mode in MODE_CODES, "--mode must be one of {0} (got: {1!r})".format(sorted(MODE_CODES), options.mode)
+    )
     if options.box is not None:
-        _require(all(options.box[i] < options.box[i + 1]
-                     for i in (0, 2, 4)),
-                 "--box is unordered: i0 < i1, j0 < j1, k0 < k1 "
-                 "expected (got: {0})".format(options.box))
+        _require(
+            all(options.box[i] < options.box[i + 1] for i in (0, 2, 4)),
+            "--box is unordered: i0 < i1, j0 < j1, k0 < k1 " "expected (got: {0})".format(options.box),
+        )
 
 
 def output_base_name(options, ofilename):
@@ -1337,8 +1451,7 @@ def output_base_name(options, ofilename):
     """
     name = ("SMOOTHED-" if options.smooth else "") + ofilename
     if options.box is not None:
-        tag = safe_filename(
-            "BOX[{0}:{1}x{2}:{3}x{4}:{5}]-".format(*options.box))
+        tag = safe_filename("BOX[{0}:{1}x{2}:{3}x{4}:{5}]-".format(*options.box))
         name = tag + name
     return "FIELD-R{0}-{1}".format(options.rank, name)
 
@@ -1359,7 +1472,7 @@ def run(options):
     Binarization policy: `0 <= min and max <= 1` -> the image is
     **already binary**, taken as-is; otherwise threshold at `> 127`.
     """
-    from pymiam import io as _io          # pymiam.io
+    from pymiam import io as _io  # pymiam.io
 
     check_options(options)
 
@@ -1368,15 +1481,14 @@ def run(options):
         # Promote a 2-D image to (nx, ny, 1): a 2-D volume is
         # rejected by the computation ("img must be 3-D").
         raw = raw[:, :, np.newaxis]
-    _require(raw.ndim == 3,
-             "the input image must be 2D or 3D; read: {0}D".format(raw.ndim))
+    _require(raw.ndim == 3, "the input image must be 2D or 3D; read: {0}D".format(raw.ndim))
 
     if options.box is not None:
         shape = raw.shape
-        _require(all(0 <= options.box[i] < options.box[i + 1] <= shape[i // 2]
-                     for i in (0, 2, 4)),
-                 "--box {0} is out of bounds for the image of shape "
-                 "{1}".format(options.box, shape))
+        _require(
+            all(0 <= options.box[i] < options.box[i + 1] <= shape[i // 2] for i in (0, 2, 4)),
+            "--box {0} is out of bounds for the image of shape " "{1}".format(options.box, shape),
+        )
         cropped = _io.apply_box(raw, options.box)
     else:
         cropped = raw
@@ -1413,13 +1525,24 @@ def run(options):
     metadata = None
     if not options.nometa:
         metadata = _io.build_run_metadata(
-            parameters=parameters, input_path=options.input, input_array=raw,
-            input_box=options.box, input_normalization=normalization,
-            pad_before_compute=1, pad_value=0, input_dtype=np.uint8)
+            parameters=parameters,
+            input_path=options.input,
+            input_array=raw,
+            input_box=options.box,
+            input_normalization=normalization,
+            pad_before_compute=1,
+            pad_value=0,
+            input_dtype=np.uint8,
+        )
 
     x, y, z, scalars = local_orientation_field(
-        img=image, rank=options.rank, mode=mode, n_dir=options.ndir,
-        smooth=options.smooth, smoothsize=options.smoothsize)
+        img=image,
+        rank=options.rank,
+        mode=mode,
+        n_dir=options.ndir,
+        smooth=options.smooth,
+        smoothsize=options.smoothsize,
+    )
 
     print("Saving files...")
 
@@ -1427,8 +1550,7 @@ def run(options):
         ofilename = options.output
     else:
         ofilename = os.path.splitext(options.input)[0] + ".vtk"
-    out_path = os.path.join(os.getcwd(),
-                            output_base_name(options, ofilename))
+    out_path = os.path.join(os.getcwd(), output_base_name(options, ofilename))
     parent = os.path.dirname(os.path.abspath(out_path))
     if parent and not os.path.isdir(parent):
         os.makedirs(parent, exist_ok=True)
@@ -1436,27 +1558,33 @@ def run(options):
     # Back to the original volume: the computation border is not a
     # result.
     crop = (slice(1, -1), slice(1, -1), slice(1, -1))
-    written = _io.write_orientation_field(
-        out_path, x[crop], y[crop], z[crop], scalars[crop], metadata)
+    written = _io.write_orientation_field(out_path, x[crop], y[crop], z[crop], scalars[crop], metadata)
 
     print("  vector  :", written["vector"])
     print("  scalar  :", written["scalar"])
     if written["metadata"] is not None:
         print("  metadata :", written["metadata"])
-        report = _io.verify_run_metadata(written["metadata"],
-                                         input_path=options.input)
-        print("  input verification :", report["path"],
-              "ok =", report["ok"], "(", report["checked"], "checks, ",
-              report["skipped"], "skipped)")
+        report = _io.verify_run_metadata(written["metadata"], input_path=options.input)
+        print(
+            "  input verification :",
+            report["path"],
+            "ok =",
+            report["ok"],
+            "(",
+            report["checked"],
+            "checks, ",
+            report["skipped"],
+            "skipped)",
+        )
     else:
         print("  metadata : --nometa, no sidecar written")
 
     if options.view:
         from mayavi import mlab
+
         mlab.figure(bgcolor=(1, 1, 1), size=(600, 600))
         vec = mlab.pipeline.vector_scatter(x, y, z)
-        vectors = mlab.pipeline.glyph(vec, mode="2ddash", scale_mode="vector",
-                                      scale_factor=5, line_width=2)
+        vectors = mlab.pipeline.glyph(vec, mode="2ddash", scale_mode="vector", scale_factor=5, line_width=2)
         vectors.glyph.color_mode = "color_by_vector"
 
         mlab.outline(color=(0, 0, 0))
