@@ -185,6 +185,130 @@ def view_file(vtkfile, mode="plane", low_t=1, high_t=None, colormap="gray"):
 # -- vector-field visualization ------------------------------------------------
 
 
+def direction_to_rgb(directions):
+    """Map vector directions to antipodal-invariant RGB colours.
+
+    This is the colour map used by the ``'direction'`` coloring mode of
+    :func:`view_vector_field`.  Every direction is normalised and its
+    components are taken in absolute value, so that antipodal vectors
+    (``v`` and ``-v``) share the same colour.  The mapping is
+    X -> red, Y -> green, Z -> blue.
+
+    Parameters
+    ----------
+    directions : array_like
+        A ``(..., 3)`` array of direction vectors (the last axis holds
+        the vector components).  Zero-length vectors map to black.
+
+    Returns
+    -------
+    np.ndarray
+        RGB colours in ``[0, 1]`` with shape ``(..., 3)``.
+    """
+    directions = np.asarray(directions, dtype=np.float64)
+    norms = np.linalg.norm(directions, axis=-1, keepdims=True)
+    norms = np.where(norms == 0.0, 1e-10, norms)
+    return np.abs(directions / norms)
+
+
+def orientation_legend_sphere(theta_resolution=48, phi_resolution=48):
+    """Build a unit sphere coloured by the ``'direction'`` colour map.
+
+    Every vertex is coloured with :func:`direction_to_rgb` of its own
+    (unit) position, so the sphere displays the full antipodal
+    orientation colour mapping.  It is intended as a legend for a vector
+    field rendered with ``coloring='direction'``.
+
+    The colour array is named ``direction_rgb`` on purpose: a scalars
+    name ending in ``_rgb``/``_rgba`` makes PyVista render the values as
+    true per-vertex RGB instead of mapping them through a colour map.
+
+    Parameters
+    ----------
+    theta_resolution, phi_resolution : int, optional
+        Number of divisions of the sphere mesh (default ``48``).
+
+    Returns
+    -------
+    pyvista.PolyData
+        A unit sphere with a ``direction_rgb`` point-data array.
+    """
+    import pyvista as pv
+
+    sphere = pv.Sphere(
+        radius=1.0, theta_resolution=theta_resolution, phi_resolution=phi_resolution
+    )
+    sphere.point_data["direction_rgb"] = direction_to_rgb(sphere.points)
+    return sphere
+
+
+def _add_orientation_legend(plotter, bounds, screen_fraction=0.12):
+    """Add a 3-D orientation legend sphere to the left of the data.
+
+    The legend sphere (coloured by the ``'direction'`` colour map, see
+    :func:`orientation_legend_sphere`) is added to the scene with
+    ``add_mesh`` as a regular 3-D object: it shares the scene camera and
+    the mouse interaction, and is positioned to the left of the data's
+    bounding box.
+
+    Its radius is computed from the current camera so that its diameter
+    always occupies ``screen_fraction`` of the viewport height, and a
+    render observer keeps it that size as the camera zooms -- i.e. the
+    sphere has a constant on-screen size regardless of the zoom level.
+
+    Parameters
+    ----------
+    plotter : pyvista.Plotter
+        The plotter the legend is added to.
+    bounds : tuple
+        ``(xmin, xmax, ymin, ymax, zmin, zmax)`` bounds of the data.
+    screen_fraction : float, optional
+        Sphere diameter as a fraction of the viewport height (default
+        ``0.12``, i.e. 12 %).  Keep in the 0.10-0.15 range.
+
+    Returns
+    -------
+    pyvista.PolyData
+        The legend sphere that was added to the scene.
+    """
+    import math
+
+    sphere = orientation_legend_sphere(theta_resolution=48, phi_resolution=48)
+    xmin, xmax, ymin, ymax, zmin, zmax = bounds
+    extent = min(xmax - xmin, ymax - ymin, zmax - zmin)
+    # Placed on the +x side, which appears on the left in the default
+    # view (mirrors the historical legend that sat at +nx * 1.5).
+    centre = np.array(
+        [
+            xmax + 0.5 * extent if extent > 0 else xmax,
+            0.5 * (ymin + ymax),
+            0.5 * (zmin + zmax),
+        ]
+    )
+
+    # Keep the mesh a unit sphere at the origin; the actor transform
+    # places it at ``centre`` and sets its radius, so resizing never
+    # moves it about the wrong point.
+    actor = plotter.add_mesh(sphere, scalars="direction_rgb", show_scalar_bar=False)
+    actor.position = tuple(centre)
+
+    def _resize(_obj=None, _event=None):
+        camera = plotter.camera
+        if camera.parallel_projection:
+            radius = screen_fraction * camera.parallel_scale
+        else:
+            dist = float(np.linalg.norm(np.asarray(camera.position) - centre))
+            half_fov = 0.5 * math.radians(camera.view_angle)
+            radius = screen_fraction * dist * math.tan(half_fov)
+        if not np.isfinite(radius) or radius <= 0:
+            return
+        actor.scale = (radius, radius, radius)
+
+    plotter.render_window.AddObserver("EndEvent", _resize)
+    _resize()  # apply an initial size before the first render
+    return sphere
+
+
 def view_vector_field(
     x,
     y,
@@ -199,6 +323,7 @@ def view_vector_field(
     overlay_mode="iso",
     overlay_level=None,
     colormap="viridis",
+    orientation_legend=False,
     interactive=False,
 ):
     """Visualize a 3-D vector field with PyVista.
@@ -256,6 +381,14 @@ def view_vector_field(
     colormap : str, optional
         Matplotlib / PyVista colormap for ``'scalar'`` and
         ``'magnitude'`` coloring modes (default ``'viridis'``).
+    orientation_legend : bool, optional
+        If ``True``, add a 3-D legend sphere to the left of the data.
+        The sphere is coloured by the ``'direction'`` colour map
+        (:func:`direction_to_rgb`), so it matches the colours used when
+        ``coloring='direction'``.  It is a regular scene object added
+        with ``add_mesh``, and its radius tracks the camera so that it
+        keeps a constant on-screen size (about 12 % of the viewport
+        height) as you zoom.  Default ``False``.
     interactive : bool, optional
         If ``True``, force an interactive window (``Plotter(notebook=False,
         off_screen=False)``).  Default ``False`` (uses PyVista's
@@ -342,11 +475,8 @@ def view_vector_field(
         color_array = "magnitudes"
         cmap = colormap
     elif coloring == "direction":
-        dirs = vectors / mags_safe[:, np.newaxis]
-        # Absolute values ensure smooth antipodal invariance: |v| == |-v|
-        # RGB mapping: X -> Red, Y -> Green, Z -> Blue
-        rgb = np.abs(dirs)
-        grid.point_data["direction_rgb"] = rgb
+        # Antipodal-invariant |d| colour map (see direction_to_rgb).
+        grid.point_data["direction_rgb"] = direction_to_rgb(vectors)
         color_array = "direction_rgb"
         cmap = None
     else:
@@ -437,6 +567,10 @@ def view_vector_field(
             plotter.add_volume(og, cmap="viridis", opacity=[0.0, 0.1, 0.3, 0.5])
         else:
             raise ValueError("unknown overlay_mode {!r} " "(expected: 'iso' or 'volume')".format(overlay_mode))
+
+    # -- optional orientation legend (sphere to the left of the data) --
+    if orientation_legend:
+        _add_orientation_legend(plotter, grid.bounds)
 
     plotter.show()
 
