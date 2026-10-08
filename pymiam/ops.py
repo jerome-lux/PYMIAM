@@ -162,6 +162,13 @@ def _out_of_bounds(idx, size):
 # ---------------------------------------------------------------------------
 @njit(cache=True, parallel=True, fastmath=True)
 def _dilation3d(img, se, mode, cval, origin, init):
+    """Grey-level dilation of a 3-D image: local maximum over the footprint.
+
+    Numba kernel, parallel over the first axis (z). ``se`` is the boolean
+    footprint, ``mode`` a boundary-mode code (see ``_MODE_*``), ``cval`` the
+    fill value used in ``constant`` mode, ``origin`` the per-axis origin
+    offset, and ``init`` the neutral starting value (dtype minimum).
+    """
     out = np.empty_like(img)
     nz, ny, nx = se.shape
     cz, cy, cx = nz // 2, ny // 2, nx // 2
@@ -196,6 +203,13 @@ def _dilation3d(img, se, mode, cval, origin, init):
 
 @njit(cache=True, parallel=True, fastmath=True)
 def _erosion3d(img, se, mode, cval, origin, init):
+    """Grey-level erosion of a 3-D image: local minimum over the footprint.
+
+    Numba kernel, parallel over the first axis (z). ``se`` is the boolean
+    footprint, ``mode`` a boundary-mode code (see ``_MODE_*``), ``cval`` the
+    fill value used in ``constant`` mode, ``origin`` the per-axis origin
+    offset, and ``init`` the neutral starting value (dtype maximum).
+    """
     out = np.empty_like(img)
     nz, ny, nx = se.shape
     cz, cy, cx = nz // 2, ny // 2, nx // 2
@@ -230,6 +244,13 @@ def _erosion3d(img, se, mode, cval, origin, init):
 
 @njit(cache=True, parallel=True, fastmath=True)
 def _dilation2d(img, se, mode, cval, origin, init):
+    """Grey-level dilation of a 2-D image: local maximum over the footprint.
+
+    Numba kernel, parallel over the first axis (y). ``se`` is the boolean
+    footprint, ``mode`` a boundary-mode code (see ``_MODE_*``), ``cval`` the
+    fill value used in ``constant`` mode, ``origin`` the per-axis origin
+    offset, and ``init`` the neutral starting value (dtype minimum).
+    """
     out = np.empty_like(img)
     ny, nx = se.shape
     cy, cx = ny // 2, nx // 2
@@ -259,6 +280,13 @@ def _dilation2d(img, se, mode, cval, origin, init):
 
 @njit(cache=True, parallel=True, fastmath=True)
 def _erosion2d(img, se, mode, cval, origin, init):
+    """Grey-level erosion of a 2-D image: local minimum over the footprint.
+
+    Numba kernel, parallel over the first axis (y). ``se`` is the boolean
+    footprint, ``mode`` a boundary-mode code (see ``_MODE_*``), ``cval`` the
+    fill value used in ``constant`` mode, ``origin`` the per-axis origin
+    offset, and ``init`` the neutral starting value (dtype maximum).
+    """
     out = np.empty_like(img)
     ny, nx = se.shape
     cy, cx = ny // 2, nx // 2

@@ -213,22 +213,45 @@ if njit is not None:
 
     def _pm_kernel_parallel(dst, src, shape, dt, kappa, option, spacing,
                             stride):
+        """One Perona-Malik anisotropic-diffusion step (parallel build).
+
+        Thin wrapper compiled with ``parallel=True``; delegates to
+        ``_pm_step_impl``. ``dst``/``src`` are the output/input views,
+        ``dt`` the time step, ``kappa`` the conductivity parameter,
+        ``option`` the conduction-function code, ``spacing`` the voxel
+        spacing and ``stride`` the row stride of the underlying buffer.
+        """
         _pm_step_impl(dst, src, shape, dt, kappa, option, spacing, stride)
 
 
     def _pm_kernel_serial(dst, src, shape, dt, kappa, option, spacing,
                           stride):
+        """One Perona-Malik anisotropic-diffusion step (serial build).
+
+        Thin wrapper compiled with ``parallel=False``; delegates to
+        ``_pm_step_impl`` (see ``_pm_kernel_parallel`` for the arguments).
+        """
         _pm_step_impl(dst, src, shape, dt, kappa, option, spacing, stride)
 
 
     def _curv_kernel_parallel(dst, src, shape, dt, kappa, option, spacing,
                               stride):
+        """One mean-curvature diffusion step (parallel build).
+
+        Thin wrapper compiled with ``parallel=True``; delegates to
+        ``_curv_step_impl``. Arguments as in ``_pm_kernel_parallel``.
+        """
         _curv_step_impl(dst, src, shape, dt, kappa, option, spacing,
                         stride)
 
 
     def _curv_kernel_serial(dst, src, shape, dt, kappa, option, spacing,
                             stride):
+        """One mean-curvature diffusion step (serial build).
+
+        Thin wrapper compiled with ``parallel=False``; delegates to
+        ``_curv_step_impl`` (see ``_pm_kernel_parallel`` for the arguments).
+        """
         _curv_step_impl(dst, src, shape, dt, kappa, option, spacing,
                         stride)
 
@@ -487,6 +510,12 @@ def sharpen(im, alpha=1.0):
     
     @njit(parallel=True, cache=True)
     def _sharpen_kernel(im_f, blurred, alpha):
+        """Unsharp-masking sharpen (Numba kernel, parallel over voxels).
+
+        ``result = im + alpha * (im - blurred)``. ``im_f`` is the input as
+        float32, ``blurred`` the Gaussian-blurred version, ``alpha`` the
+        sharpening strength.
+        """
         result = np.empty_like(im_f, dtype=np.float32)
         for i in prange(im_f.size):
             result.flat[i] = im_f.flat[i] + alpha * (im_f.flat[i] - blurred.flat[i])
@@ -577,6 +606,12 @@ def area_opening(im, n=1, connectivity='chessboard'):
     # Use Numba for volume computation
     @njit(parallel=True, cache=True)
     def compute_volumes(labels, im, nlab):
+        """Sum of ``im`` values per connected-component label (Numba).
+
+        ``labels`` is the integer label array, ``im`` the image values to
+        accumulate, ``nlab`` the number of labels. Returns an int64 array of
+        length ``nlab + 1`` (index 0 unused) with the volume of each label.
+        """
         vol = np.zeros(nlab + 1, dtype=np.int64)
         for i in prange(im.size):
             label = labels.flat[i]
@@ -586,6 +621,11 @@ def area_opening(im, n=1, connectivity='chessboard'):
     
     @njit(parallel=True, cache=True)
     def compute_indicator(vol, n, nlab):
+        """Binary keep/drop indicator per label (Numba).
+
+        ``ind[i] = 1`` when the volume ``vol[i]`` exceeds the threshold
+        ``n`` (components small enough are removed by area opening).
+        """
         ind = np.zeros(nlab + 1, dtype=np.uint8)
         for i in prange(nlab + 1):
             if vol[i] > n:
