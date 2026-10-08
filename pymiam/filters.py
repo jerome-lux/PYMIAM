@@ -490,9 +490,11 @@ def normalize(array):
 
 def sharpen(im, alpha=1.0):
     """Sharpen image using unsharp masking (CPU version)
-    
-    Uses scipy.ndimage with Numba optimization.
-    
+
+    The Gaussian blur runs through the Numba kernel of ``pymiam.ops``
+    (bit-identical to ``scipy.ndimage.gaussian_filter``), and the
+    unsharp combination is a parallel Numba kernel.
+
     Parameters:
     -----------
     im : numpy array
@@ -505,7 +507,7 @@ def sharpen(im, alpha=1.0):
     numpy array
         Sharpened image
     """
-    blurred = nd.gaussian_filter(im, 1).astype(np.float32)
+    blurred = ops.gaussian_filter(im, 1).astype(np.float32)
     im_f = im.astype(np.float32)
     
     @njit(parallel=True, cache=True)
@@ -553,12 +555,16 @@ def sharpen_cupy(im, alpha=1.0):
     return cp.asnumpy(result)
 
 def contrast(image, se=None):
-    """Toggle Contrast Filter (CPU version)"""
+    """Toggle Contrast Filter (CPU version)
+
+    Dilation/erosion run through the Numba kernels of ``pymiam.ops``
+    (same scipy.ndimage defaults: mode='reflect', cval=0).
+    """
     if se is None:
         se = nd.generate_binary_structure(image.ndim, image.ndim)
-    
-    dil = nd.grey_dilation(image, footprint=se)
-    ero = nd.grey_erosion(image, footprint=se)
+
+    dil = ops.dilation(image, footprint=se)
+    ero = ops.erosion(image, footprint=se)
     
     a = dil - image
     b = image - ero
@@ -591,8 +597,10 @@ def contrast_cupy(image, se=None):
 
 def area_opening(im, n=1, connectivity='chessboard'):
     """remove the connected parts of the image containing fewer than n voxels (CPU version)
-    
-    Uses Numba for optimized computation.
+
+    The connected-component labeling runs through the Numba kernel of
+    ``pymiam.ops`` (bit-identical to ``scipy.ndimage.label``), and the
+    per-label volumes / keep-drop indicator are parallel Numba kernels.
     """
     if connectivity == "chessboard":
         se = nd.generate_binary_structure(im.ndim, im.ndim)
@@ -601,7 +609,7 @@ def area_opening(im, n=1, connectivity='chessboard'):
     else:
         se = nd.generate_binary_structure(im.ndim, im.ndim)
     
-    labels, nlab = nd.label(im, structure=se)
+    labels, nlab = ops.label(im, structure=se)
     
     # Use Numba for volume computation
     @njit(parallel=True, cache=True)
@@ -661,7 +669,11 @@ def area_opening_cupy(im, n=1, connectivity='chessboard'):
     return cp.asnumpy(result)
 
 def fill_holes(im, connectivity='chessboard'):
-    """Remove isolated solid parts (value=1) not touching the borders (CPU version)"""
+    """Remove isolated solid parts (value=1) not touching the borders (CPU version)
+
+    The connected-component labeling of the (inverted, hole-filled)
+    image runs through the Numba kernel of ``pymiam.ops``.
+    """
     if connectivity == "chessboard":
         se = nd.generate_binary_structure(im.ndim, im.ndim)
     elif connectivity == "taxicab":
@@ -672,8 +684,8 @@ def fill_holes(im, connectivity='chessboard'):
     i = np.where(im, 0, 1).astype(np.uint8)
     i = nd.binary_fill_holes(i, structure=se)
     i = np.where(i, 0, 1).astype(np.uint8)
-    
-    labels, nCC = nd.label(i, structure=se)
+
+    labels, nCC = ops.label(i, structure=se)
     
     if nCC > 1:
         volumes = nd.sum(i, labels=labels, index=range(1, nCC+1))
@@ -713,16 +725,28 @@ def fill_holes_cupy(im, connectivity='chessboard'):
     return cp.asnumpy(i)
 
 def fill_noisy_holes(im, size=1, d=3):
-    """Remove noisy holes from binary image (CPU version)"""
+    """Remove noisy holes from binary image (CPU version)
+
+    The ``iterations=size`` binary dilation/erosion run through the
+    Numba kernels of ``pymiam.ops``: each iteration is one
+    dilation/erosion pass with the same structure, which is exactly
+    scipy's multi-iteration semantics. ``mode='constant'`` reproduces
+    scipy's ``border_value`` (0 for dilation, 1 for erosion). The
+    border-connected component labeling also runs through the Numba
+    kernel of ``pymiam.ops``.
+    """
     se = nd.generate_binary_structure(3, d)
-    
+    im_u = np.where(im, 1, 0).astype(np.uint8)
+
     # Dilation to close the holes connected to the background
-    dil = nd.binary_dilation(im, iterations=size, structure=se, border_value=0)
-    
+    dil = im_u
+    for _ in range(size):
+        dil = ops.dilation(dil, footprint=se, mode="constant", cval=0)
+
     # Identification of the connected components connected to the borders
     invert = np.where(dil, 0, 1)
-    label, nCC = nd.label(invert)
-    
+    label, nCC = ops.label(invert)
+
     # Only the largest in volume is kept, the other CCs are removed
     if nCC > 1:
         volumes = nd.sum(invert, labels=label, index=range(1, nCC+1))
@@ -733,8 +757,10 @@ def fill_noisy_holes(im, size=1, d=3):
         # (dilated) foreground itself.
         i = np.where(invert, 0, 1)
 
-    final = nd.binary_erosion(i, iterations=size, structure=se, border_value=1)
-    
+    final = i
+    for _ in range(size):
+        final = ops.erosion(final, footprint=se, mode="constant", cval=1)
+
     return final.astype(np.uint8)
 
 
@@ -829,8 +855,13 @@ def regmax_cupy(f, h=1, connectivity="chessboard"):
 
 
 def openrec(im, se, connectivity="chessboard"):
-    """Opening by reconstruction (CPU version)"""
-    ero = nd.minimum_filter(im, footprint=se)
+    """Opening by reconstruction (CPU version)
+
+    The opening (local minimum over the structuring element) runs
+    through the Numba erosion kernel of ``pymiam.ops`` (same
+    scipy.ndimage defaults: mode='reflect', cval=0).
+    """
+    ero = ops.erosion(im, footprint=se)
     return ops.infrec(im, ero, connectivity)
 
 
@@ -849,8 +880,13 @@ def openrec_cupy(im, se, connectivity="chessboard"):
 
 
 def closerec(im, se, connectivity="chessboard"):
-    """Closing by reconstruction (CPU version)"""
-    dil = nd.maximum_filter(im, footprint=se)
+    """Closing by reconstruction (CPU version)
+
+    The closing (local maximum over the structuring element) runs
+    through the Numba dilation kernel of ``pymiam.ops`` (same
+    scipy.ndimage defaults: mode='reflect', cval=0).
+    """
+    dil = ops.dilation(im, footprint=se)
     return ops.suprec(im, dil, connectivity)
 
 

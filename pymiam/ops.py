@@ -495,6 +495,313 @@ def suprec(input, marker, connectivity="chessboard"):
 
 
 # ---------------------------------------------------------------------------
+# Numba kernels : connected-component labeling (scipy.ndimage.label)
+# ---------------------------------------------------------------------------
+@njit(cache=True)
+def _uf_find(parent, i):
+    """Union-find ``find`` with path halving."""
+    while parent[i] != i:
+        parent[i] = parent[parent[i]]
+        i = parent[i]
+    return i
+
+
+@njit(cache=True)
+def _uf_union(parent, a, b):
+    """Union-find ``union`` keeping the smallest root (so a component's
+    root is the label of its first-encountered voxel)."""
+    ra = _uf_find(parent, a)
+    rb = _uf_find(parent, b)
+    if ra == rb:
+        return ra
+    if ra > rb:
+        ra, rb = rb, ra
+    parent[rb] = ra
+    return ra
+
+
+@njit(cache=True)
+def _past_neighbors(structure, strides):
+    """Past neighbors of a symmetric ``structure`` (flat offset < 0 in
+    the image scan), given the C-order ``strides`` of the image.
+
+    Returns ``(offs, disp)``: ``offs`` the flat C-order offsets and
+    ``disp`` the per-axis displacement of each neighbor (values in
+    {-1, 0, +1}). The displacements are needed at runtime to reject
+    neighbors that fall outside the image at a border: a negative flat
+    offset alone can still wrap to the wrong voxel (e.g. the left
+    neighbor of the first column is the last column of the previous
+    row), so each axis is checked individually.
+    """
+    ndim = structure.ndim
+    sstride = np.empty(ndim, np.int64)
+    sstride[ndim - 1] = 1
+    for ax in range(ndim - 2, -1, -1):
+        sstride[ax] = sstride[ax + 1] * structure.shape[ax + 1]
+    center = np.empty(ndim, np.int64)
+    for ax in range(ndim):
+        center[ax] = structure.shape[ax] // 2
+    offs = np.empty(structure.size, np.int64)
+    disp = np.empty((structure.size, ndim), np.int64)
+    n = 0
+    for idx in range(structure.size):
+        if structure.flat[idx] == 0:
+            continue
+        off = 0
+        for ax in range(ndim):
+            j = (idx // sstride[ax]) % structure.shape[ax]
+            d = j - center[ax]
+            disp[n, ax] = d
+            off += d * strides[ax]
+        if off < 0:
+            offs[n] = off
+            n += 1
+    return offs[:n], disp[:n, :]
+
+
+@njit(cache=True)
+def _label_impl(img, structure):
+    """Single-pass connected components in C scan order, with a
+    union-find over provisional labels.
+
+    A new provisional label is created exactly at the first voxel of
+    each component, so the components' roots (smallest provisional
+    labels) are ordered by first encounter; the final relabeling maps
+    them to 1..N in that order, which matches scipy.ndimage.label.
+    Returns ``(labels, num_components)`` with int32 labels.
+    """
+    shape = img.shape
+    ndim = img.ndim
+    size = img.size
+    strides = np.empty(ndim, np.int64)
+    strides[ndim - 1] = 1
+    for ax in range(ndim - 2, -1, -1):
+        strides[ax] = strides[ax + 1] * shape[ax + 1]
+    offs, disp = _past_neighbors(structure, strides)
+    noffs = offs.shape[0]
+    coord = np.empty(ndim, np.int64)
+
+    labels = np.zeros(size, np.int32)
+    parent = np.empty(size + 1, np.int64)
+    next_label = 1
+    for flat in range(size):
+        if img.flat[flat] == 0:
+            continue
+        for ax in range(ndim):
+            coord[ax] = (flat // strides[ax]) % shape[ax]
+        root = -1
+        for k in range(noffs):
+            # the neighbor must exist in the image: a negative flat
+            # offset alone can wrap to the wrong voxel at a border
+            # (e.g. left of the first column), so every axis is checked
+            valid = True
+            for ax in range(ndim):
+                d = disp[k, ax]
+                if d < 0 and coord[ax] == 0:
+                    valid = False
+                    break
+                if d > 0 and coord[ax] == shape[ax] - 1:
+                    valid = False
+                    break
+            if not valid:
+                continue
+            l = labels[flat + offs[k]]
+            if l > 0:
+                if root < 0:
+                    root = l
+                else:
+                    root = _uf_union(parent, root, l)
+        if root < 0:
+            parent[next_label] = next_label
+            root = next_label
+            next_label += 1
+        labels[flat] = root
+
+    # increasing root order == first-encounter order (see docstring)
+    rootmap = np.zeros(next_label, np.int64)
+    ncomp = 0
+    for lid in range(1, next_label):
+        if parent[lid] == lid:
+            ncomp += 1
+            rootmap[lid] = ncomp
+    out = np.empty(size, np.int32)
+    for flat in range(size):
+        l = labels[flat]
+        if l > 0:
+            out[flat] = rootmap[_uf_find(parent, l)]
+        else:
+            out[flat] = 0
+    return out.reshape(shape), ncomp
+
+
+def label(input, structure=None):
+    """Connected-component labeling of a binary image (Numba).
+
+    Mirrors ``scipy.ndimage.label``: nonzero voxels are foreground, two
+    foreground voxels belong to the same component when they are
+    neighbors inside ``structure`` (which must be symmetric). Labels are
+    assigned 1..N in the order the components are first encountered in
+    C scan order, like scipy.
+
+    Parameters
+    ----------
+    input : array_like
+        Binary image (any dimensionality, 1-D to 3-D in practice).
+    structure : ndarray, optional
+        Symmetric binary structuring element (e.g. from
+        ``scipy.ndimage.generate_binary_structure``). Default is the
+        face-adjacent (taxicab) structure, as in scipy.
+
+    Returns
+    -------
+    (labels, num_features)
+        ``labels`` is an int32 array with 0 in the background and the
+        component index (1-based) elsewhere; ``num_features`` the number
+        of components.
+    """
+    input = np.asanyarray(input)
+    if input.ndim == 0:
+        raise ValueError("input must be at least 1-dimensional")
+    if structure is None:
+        structure = nd.generate_binary_structure(input.ndim, 1)
+    structure = np.asanyarray(structure, dtype=np.bool_)
+    if structure.ndim != input.ndim:
+        raise ValueError("structure dimensionality does not match input")
+    if not np.all(structure == structure[tuple(slice(None, None, -1)
+                                                for _ in range(input.ndim))]):
+        raise ValueError("structure must be symmetric")
+    if not _HAS_NUMBA:
+        return nd.label(input, structure=structure)
+    return _label_impl(input, structure)
+
+
+# ---------------------------------------------------------------------------
+# Numba kernels : separable Gaussian filter (scipy.ndimage.gaussian_filter)
+# ---------------------------------------------------------------------------
+def _gauss_weights(sigma, truncate):
+    """1-D Gaussian kernel, exactly as scipy.ndimage: half-width
+    ``lw = int(truncate * sigma + 0.5)``, weights
+    ``exp(-0.5 x^2 / sigma^2)`` normalized to sum to 1."""
+    lw = int(truncate * sigma + 0.5)
+    if lw == 0:
+        return np.array([1.0])
+    x = np.arange(-lw, lw + 1)
+    w = np.exp(-0.5 / (sigma * sigma) * x ** 2)
+    return w / w.sum()
+
+
+@njit(cache=True, parallel=True)
+def _gauss_axis(img, out, shape, stride, weights, axis, mode, cval):
+    """One 1-D Gaussian pass along ``axis`` (separable filter).
+
+    ``img``/``out`` are float64 C-order views; ``weights`` is the
+    symmetric 1-D kernel; ``mode`` a boundary-mode code (see ``_MODE_*``).
+
+    The accumulation reproduces scipy's symmetric-kernel fast path
+    exactly (center term first, then folded left/right pairs in
+    increasing offset order), so the result is bit-identical to
+    ``scipy.ndimage.gaussian_filter`` for the same kernel and mode.
+    """
+    c = weights.shape[0] // 2
+    n_ax = shape[axis]
+    s_ax = stride[axis]
+    const = (mode == _MODE_CONSTANT)
+    for flat in prange(img.size):
+        j = (flat // s_ax) % n_ax
+        acc = img.flat[flat] * weights[c]
+        for jj in range(-c, 0):
+            jl = j + jj
+            jr = j - jj
+            if const and (jl < 0 or jl >= n_ax):
+                vl = cval
+            else:
+                vl = img.flat[flat + (_b_idx(jl, n_ax, mode) - j) * s_ax]
+            if const and (jr < 0 or jr >= n_ax):
+                vr = cval
+            else:
+                vr = img.flat[flat + (_b_idx(jr, n_ax, mode) - j) * s_ax]
+            acc += (vl + vr) * weights[c + jj]
+        out.flat[flat] = acc
+
+
+def gaussian_filter(input, sigma=1.0, mode="reflect", cval=0.0, truncate=4.0):
+    """Separable Gaussian smoothing (Numba).
+
+    Mirrors ``scipy.ndimage.gaussian_filter``: one pass per axis in
+    axis order, ``sigma`` a scalar or a per-axis sequence, axes with
+    ``sigma <= 1e-15`` skipped, the computation done in double precision
+    and the result cast back to the input dtype (so integer inputs come
+    back truncated, exactly like scipy).
+
+    Parameters
+    ----------
+    input : array_like
+        Image to smooth (1-D to N-D).
+    sigma : float or sequence of floats
+        Standard deviation, scalar or one per axis (default 1.0).
+    mode : str, optional
+        Boundary mode, one of {'reflect', 'constant', 'nearest',
+        'mirror', 'wrap'} (default 'reflect', as in scipy).
+    cval : float, optional
+        Fill value in 'constant' mode (default 0.0).
+    truncate : float, optional
+        Kernel half-width in standard deviations (default 4.0, as in
+        scipy: ``lw = int(truncate * sigma + 0.5)``).
+
+    Returns
+    -------
+    ndarray
+        Smoothed image, same shape and dtype as ``input``.
+    """
+    input = np.asanyarray(input)
+    if input.ndim == 0:
+        raise ValueError("input must be at least 1-dimensional")
+    sigmas = np.atleast_1d(np.asarray(sigma, dtype=np.float64)).ravel()
+    if sigmas.size == 1 and input.ndim > 1:
+        sigmas = np.full(input.ndim, sigmas[0])
+    if sigmas.size != input.ndim:
+        raise ValueError(
+            "sigma must be a scalar or have one entry per axis "
+            "(got %d for %d)" % (sigmas.size, input.ndim))
+    if not np.all(sigmas >= 0):
+        raise ValueError("sigma must be non-negative")
+    if not truncate > 0:
+        raise ValueError("truncate must be > 0")
+    mode_c = _resolve_mode(mode)
+
+    work = np.array(input, dtype=np.float64, order="C")
+    if work.size == 0:
+        return work.astype(input.dtype)
+    buffer = np.empty_like(work)
+    shape = np.asarray(input.shape, dtype=np.int64)
+    stride = np.empty(input.ndim, np.int64)
+    stride[-1] = 1
+    for ax in range(input.ndim - 2, -1, -1):
+        stride[ax] = stride[ax + 1] * input.shape[ax + 1]
+
+    out_dtype = input.dtype
+    is_f64 = (out_dtype == np.dtype(np.float64))
+    for ax in range(input.ndim):
+        s = float(sigmas[ax])
+        if s <= 1e-15:
+            continue
+        w = _gauss_weights(s, float(truncate))
+        if w.size == 1:
+            continue
+        _gauss_axis(work, buffer, shape, stride, w, ax, mode_c, float(cval))
+        # scipy stores the result of every axis pass in the output-dtype
+        # array, so the next axis reads values already truncated/rounded
+        # to that dtype. Replicate that (no-op for float64 input).
+        if not is_f64:
+            buffer = buffer.astype(out_dtype).astype(np.float64)
+        work, buffer = buffer, work
+
+    if is_f64:
+        return work
+    return work.astype(out_dtype)
+
+
+# ---------------------------------------------------------------------------
 # Public API : CuPy (GPU) morphological reconstruction
 # ---------------------------------------------------------------------------
 def infrec_cupy(im, marker, connectivity="chessboard"):

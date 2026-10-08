@@ -11,6 +11,11 @@ Public functions covered:
       reconstruction, checked against an explicit scipy-based iterative
       reference, against analytic cases, and for the ``connectivity``
       parameter (chessboard vs taxicab).
+    * ``label``                   -- connected-component labeling, must be
+      bit-identical to ``scipy.ndimage.label`` (partition and numbering).
+    * ``gaussian_filter``         -- separable Gaussian smoothing, must be
+      bit-identical to ``scipy.ndimage.gaussian_filter`` (kernel, modes,
+      and per-axis rounding to the output dtype).
     * ``infrec_cupy`` / ``suprec_cupy`` -- GPU counterparts, checked for
       equivalence with the CPU versions.
 
@@ -390,6 +395,139 @@ class TestSupRec:
         np.testing.assert_array_equal(
             np.maximum(nd.grey_erosion(res, footprint=se, mode="reflect"), im),
             res)
+
+
+# ---------------------------------------------------------------------------
+# label (Numba) vs scipy.ndimage.label
+# ---------------------------------------------------------------------------
+class TestLabel:
+    """``ops.label`` must be bit-identical to ``scipy.ndimage.label``
+    (same partition *and* the same 1..N numbering, which is what the
+    higher-level filters rely on via ``argmax(volumes)``)."""
+
+    @pytest.mark.parametrize("ndim,shape", [(2, (21, 33)), (3, (15, 17, 19)), (1, (40,))])
+    @pytest.mark.parametrize("conn", ["chessboard", "taxicab"])
+    def test_random_matches_scipy(self, ndim, shape, conn):
+        x = _RNG.random(shape) < 0.4
+        se = nd.generate_binary_structure(ndim, ndim if conn == "chessboard" else 1)
+        ref_lab, ref_n = nd.label(x, structure=se)
+        got_lab, got_n = ops.label(x, structure=se)
+        assert got_n == ref_n
+        assert got_lab.dtype == ref_lab.dtype
+        np.testing.assert_array_equal(got_lab, ref_lab)
+
+    def test_crossing_lines(self):
+        # Two bars crossing: one component (chessboard and taxicab both
+        # connect them here).
+        x = np.zeros((10, 10), dtype=bool)
+        x[2, 2:8] = True
+        x[5, 1:6] = True
+        for conn in (2, 1):
+            se = nd.generate_binary_structure(2, conn)
+            ref_lab, ref_n = nd.label(x, structure=se)
+            got_lab, got_n = ops.label(x, structure=se)
+            np.testing.assert_array_equal(got_lab, ref_lab)
+            assert got_n == ref_n
+
+    def test_border_wrap_regression(self):
+        # Foreground on the first and last columns: the left neighbor of
+        # the first column must NOT wrap to the last column of the
+        # previous row (taxicab keeps the two columns separate).
+        x = np.zeros((6, 6), dtype=bool)
+        x[:, 0] = True
+        x[:, 5] = True
+        se = nd.generate_binary_structure(2, 1)
+        ref_lab, ref_n = nd.label(x, structure=se)
+        got_lab, got_n = ops.label(x, structure=se)
+        assert got_n == ref_n == 2
+        np.testing.assert_array_equal(got_lab, ref_lab)
+
+    def test_diagonal_border_chessboard(self):
+        # Diagonals touching the border connect under chessboard.
+        x = np.zeros((9, 9), dtype=bool)
+        x[0, 0] = x[1, 1] = x[2, 2] = True
+        x[8, 0] = x[7, 1] = True
+        se = nd.generate_binary_structure(2, 2)
+        ref_lab, ref_n = nd.label(x, structure=se)
+        got_lab, got_n = ops.label(x, structure=se)
+        np.testing.assert_array_equal(got_lab, ref_lab)
+        assert got_n == ref_n == 2
+
+    def test_all_zero_and_all_one(self):
+        z, n = ops.label(np.zeros((5, 5), dtype=bool))
+        assert n == 0 and not z.any()
+        o, n = ops.label(np.ones((5, 5), dtype=bool))
+        assert n == 1 and (o == 1).all()
+
+    def test_returns_int32_labels(self):
+        lab, _ = ops.label(_RNG.random((8, 8)) > 0.5)
+        assert lab.dtype == np.int32
+
+
+# ---------------------------------------------------------------------------
+# gaussian_filter (Numba) vs scipy.ndimage.gaussian_filter
+# ---------------------------------------------------------------------------
+class TestGaussianFilter:
+    """``ops.gaussian_filter`` must be bit-identical to
+    ``scipy.ndimage.gaussian_filter`` (same kernel, boundary modes, and
+    the per-axis rounding to the output dtype)."""
+
+    @pytest.mark.parametrize("shape", [(30,), (8, 10), (6, 7, 9)])
+    @pytest.mark.parametrize("sigma", [0.5, 1.0, 2.3])
+    @pytest.mark.parametrize("mode", ["reflect", "constant", "nearest", "mirror", "wrap"])
+    def test_f64_matches_scipy(self, shape, sigma, mode):
+        cval = 0.5 if mode == "constant" else 0.0
+        x = _RNG.random(shape)
+        ref = nd.gaussian_filter(x, sigma, mode=mode, cval=cval)
+        got = ops.gaussian_filter(x, sigma, mode=mode, cval=cval)
+        np.testing.assert_array_equal(got, ref)
+
+    @pytest.mark.parametrize("dtype", [np.uint8, np.float32, np.int32])
+    def test_dtype_roundtrip_matches_scipy(self, dtype):
+        # scipy stores each axis pass in the output dtype, so the result
+        # for a lossy dtype is NOT the float64 result simply cast: it must
+        # match scipy's per-axis truncation exactly.
+        for shape in ((6, 7, 8), (9, 11), (25,)):
+            x = (_RNG.random(shape) * 255).astype(dtype)
+            ref = nd.gaussian_filter(x, 1.0)
+            got = ops.gaussian_filter(x, 1.0)
+            assert got.dtype == ref.dtype
+            np.testing.assert_array_equal(got, ref)
+
+    def test_per_axis_sigma(self):
+        x = _RNG.random((5, 6, 7))
+        np.testing.assert_array_equal(
+            ops.gaussian_filter(x, [0.7, 1.3, 2.1]),
+            nd.gaussian_filter(x, [0.7, 1.3, 2.1]))
+
+    def test_sigma_zero_axis_skipped(self):
+        x = _RNG.random((5, 6, 7))
+        np.testing.assert_array_equal(
+            ops.gaussian_filter(x, [0.0, 1.3, 2.1]),
+            nd.gaussian_filter(x, [0.0, 1.3, 2.1]))
+
+    def test_sigma_zero_identity(self):
+        x = _RNG.random((5, 5))
+        np.testing.assert_array_equal(ops.gaussian_filter(x, 0), x)
+
+    def test_truncate(self):
+        x = _RNG.random((20,))
+        np.testing.assert_array_equal(
+            ops.gaussian_filter(x, 1.0, truncate=2.0),
+            nd.gaussian_filter(x, 1.0, truncate=2.0))
+
+    def test_constant_image(self):
+        c = np.full((6, 6, 6), 7.0)
+        np.testing.assert_array_equal(
+            ops.gaussian_filter(c, 1.2), nd.gaussian_filter(c, 1.2))
+
+    def test_invalid_mode_raises(self):
+        with pytest.raises(ValueError):
+            ops.gaussian_filter(_RNG.random((5, 5)), 1.0, mode="bogus")
+
+    def test_invalid_sigma_raises(self):
+        with pytest.raises(ValueError):
+            ops.gaussian_filter(_RNG.random((5, 5)), -1.0)
 
 
 # ---------------------------------------------------------------------------
