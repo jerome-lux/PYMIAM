@@ -492,11 +492,9 @@ def normalize(array):
         #return im
 
 def sharpen(im, alpha=1.0):
-    """Sharpen image using unsharp masking.
+    """Sharpen image using unsharp masking (CPU version)
     
-    Two implementations:
-    - GPU: uses CuPy with cupyx.scipy.ndimage
-    - CPU: uses scipy.ndimage with Numba optimization
+    Uses scipy.ndimage with Numba optimization.
     
     Parameters:
     -----------
@@ -510,22 +508,6 @@ def sharpen(im, alpha=1.0):
     numpy array
         Sharpened image
     """
-    # Try CuPy first (GPU)
-    try:
-        import cupy as cp
-        from cupyx.scipy.ndimage import gaussian_filter as cnd_gf
-        
-        if cp.cuda.is_available():
-            # Move to GPU
-            im_cp = cp.asarray(im)
-            blurred = cnd_gf(im_cp, 1).astype(cp.float32)
-            sharpened = im_cp.astype(cp.float32) + alpha * (im_cp.astype(cp.float32) - blurred)
-            result = cp.clip(sharpened, 0, 255).astype(cp.uint8)
-            return cp.asnumpy(result)
-    except (ImportError, AttributeError):
-        pass
-    
-    # CPU version with Numba optimization
     blurred = nd.gaussian_filter(im, 1).astype(np.float32)
     im_f = im.astype(np.float32)
     
@@ -539,37 +521,36 @@ def sharpen(im, alpha=1.0):
     sharpened = _sharpen_kernel(im_f, blurred, alpha)
     return np.clip(sharpened, 0, 255).astype(np.uint8)
 
-def contrast(image, se=None):
-    """Toggle Contrast Filter
+
+def sharpen_cupy(im, alpha=1.0):
+    """Sharpen image using unsharp masking (GPU version)
     
-    Two implementations:
-    - GPU: uses CuPy with cupyx.scipy.ndimage
-    - CPU: uses scipy.ndimage with Numba optimization
+    Uses CuPy with cupyx.scipy.ndimage.
+    
+    Parameters:
+    -----------
+    im : numpy array
+        Input image
+    alpha : float, optional
+        Sharpening strength (default: 1.0, realistic range 0.5-2.0)
+    
+    Returns:
+    --------
+    numpy array
+        Sharpened image
     """
-    # Try CuPy first (GPU)
-    try:
-        import cupy as cp
-        from cupyx.scipy.ndimage import grey_dilation as cnd_gd, grey_erosion as cnd_ge, generate_binary_structure as cnd_gbs
-        
-        if cp.cuda.is_available():
-            image_cp = cp.asarray(image)
-            if se is None:
-                se_cp = cnd_gbs(image_cp.ndim, image_cp.ndim)
-            else:
-                se_cp = cp.asarray(se)
-            
-            dil = cnd_gd(image_cp, footprint=se_cp)
-            ero = cnd_ge(image_cp, footprint=se_cp)
-            
-            a = dil - image_cp
-            b = image_cp - ero
-            
-            result = cp.where(a < b, dil, cp.where(a > b, ero, image_cp))
-            return cp.asnumpy(result.astype(image.dtype))
-    except (ImportError, AttributeError):
-        pass
+    import cupy as cp
+    from cupyx.scipy.ndimage import gaussian_filter as cnd_gf
     
-    # CPU version
+    # Move to GPU
+    im_cp = cp.asarray(im)
+    blurred = cnd_gf(im_cp, 1).astype(cp.float32)
+    sharpened = im_cp.astype(cp.float32) + alpha * (im_cp.astype(cp.float32) - blurred)
+    result = cp.clip(sharpened, 0, 255).astype(cp.uint8)
+    return cp.asnumpy(result)
+
+def contrast(image, se=None):
+    """Toggle Contrast Filter (CPU version)"""
     if se is None:
         se = nd.generate_binary_structure(image.ndim, image.ndim)
     
@@ -581,37 +562,35 @@ def contrast(image, se=None):
     
     return np.select([a < b, a > b, a == b], [dil, ero, image])
 
-def area_opening(im, n=1, connectivity='chessboard'):
-    """remove the connected parts of the image containing fewer than n voxels
+
+def contrast_cupy(image, se=None):
+    """Toggle Contrast Filter (GPU version)
     
-    Two implementations:
-    - GPU: uses CuPy with cupyx.scipy.ndimage
-    - CPU: uses Numba-optimized computation
+    Uses CuPy with cupyx.scipy.ndimage.
     """
-    # Try CuPy first (GPU)
-    try:
-        import cupy as cp
-        from cupyx.scipy.ndimage import label as cnd_label, sum as cnd_sum, generate_binary_structure as cnd_gen_struct
-        
-        if cp.cuda.is_available():
-            im_cp = cp.asarray(im)
-            
-            if connectivity == "chessboard":
-                se = cnd_gen_struct(im_cp.ndim, im_cp.ndim)
-            elif connectivity == "taxicab":
-                se = cnd_gen_struct(im_cp.ndim, 1)
-            else:
-                se = cnd_gen_struct(im_cp.ndim, im_cp.ndim)
-            
-            labels, nlab = cnd_label(im_cp, structure=se)
-            vol = cnd_sum(im_cp, labels=labels, index=cp.arange(0, nlab+1))
-            ind = cp.where(vol > n, 1, 0).astype(cp.uint8)
-            result = ind[labels]
-            return cp.asnumpy(result)
-    except (ImportError, AttributeError):
-        pass
+    import cupy as cp
+    from cupyx.scipy.ndimage import grey_dilation as cnd_gd, grey_erosion as cnd_ge, generate_binary_structure as cnd_gbs
     
-    # CPU version with Numba optimization
+    image_cp = cp.asarray(image)
+    if se is None:
+        se_cp = cnd_gbs(image_cp.ndim, image_cp.ndim)
+    else:
+        se_cp = cp.asarray(se)
+    
+    dil = cnd_gd(image_cp, footprint=se_cp)
+    ero = cnd_ge(image_cp, footprint=se_cp)
+    
+    a = dil - image_cp
+    b = image_cp - ero
+    
+    result = cp.where(a < b, dil, cp.where(a > b, ero, image_cp))
+    return cp.asnumpy(result.astype(image.dtype))
+
+def area_opening(im, n=1, connectivity='chessboard'):
+    """remove the connected parts of the image containing fewer than n voxels (CPU version)
+    
+    Uses Numba for optimized computation.
+    """
     if connectivity == "chessboard":
         se = nd.generate_binary_structure(im.ndim, im.ndim)
     elif connectivity == "taxicab":
@@ -643,44 +622,32 @@ def area_opening(im, n=1, connectivity='chessboard'):
     ind = compute_indicator(vol, n, nlab)
     return ind[labels]
 
-def fill_holes(im, connectivity='chessboard'):
-    """Remove isolated solid parts (value=1) not touching the borders
+
+def area_opening_cupy(im, n=1, connectivity='chessboard'):
+    """remove the connected parts of the image containing fewer than n voxels (GPU version)
     
-    Two implementations:
-    - GPU: uses CuPy with cupyx.scipy.ndimage
-    - CPU: uses scipy.ndimage with Numba optimization
+    Uses CuPy with cupyx.scipy.ndimage.
     """
-    # Try CuPy first (GPU)
-    try:
-        import cupy as cp
-        from cupyx.scipy.ndimage import binary_fill_holes as cnd_bfh, label as cnd_label, sum as cnd_sum, generate_binary_structure as cnd_gen_struct
-        
-        if cp.cuda.is_available():
-            im_cp = cp.asarray(im)
-            
-            if connectivity == "chessboard":
-                se = cnd_gen_struct(im_cp.ndim, im_cp.ndim)
-            elif connectivity == "taxicab":
-                se = cnd_gen_struct(im_cp.ndim, 1)
-            else:
-                se = cnd_gen_struct(im_cp.ndim, im_cp.ndim)
-            
-            i = cp.where(im_cp, 0, 1).astype(cp.uint8)
-            i = cnd_bfh(i, structure=se)
-            i = cp.where(i, 0, 1).astype(cp.uint8)
-            
-            labels, nCC = cnd_label(i, structure=se)
-            
-            if nCC > 1:
-                volumes = cnd_sum(i, labels=labels, index=cp.arange(1, nCC+1))
-                max_vol_idx = cp.argmax(volumes)
-                i = cp.where(labels == max_vol_idx + 1, 1, 0).astype(cp.uint8)
-            
-            return cp.asnumpy(i)
-    except (ImportError, AttributeError):
-        pass
+    import cupy as cp
+    from cupyx.scipy.ndimage import label as cnd_label, sum as cnd_sum, generate_binary_structure as cnd_gen_struct
     
-    # CPU version
+    im_cp = cp.asarray(im)
+    
+    if connectivity == "chessboard":
+        se = cnd_gen_struct(im_cp.ndim, im_cp.ndim)
+    elif connectivity == "taxicab":
+        se = cnd_gen_struct(im_cp.ndim, 1)
+    else:
+        se = cnd_gen_struct(im_cp.ndim, im_cp.ndim)
+    
+    labels, nlab = cnd_label(im_cp, structure=se)
+    vol = cnd_sum(im_cp, labels=labels, index=cp.arange(0, nlab+1))
+    ind = cp.where(vol > n, 1, 0).astype(cp.uint8)
+    result = ind[labels]
+    return cp.asnumpy(result)
+
+def fill_holes(im, connectivity='chessboard'):
+    """Remove isolated solid parts (value=1) not touching the borders (CPU version)"""
     if connectivity == "chessboard":
         se = nd.generate_binary_structure(im.ndim, im.ndim)
     elif connectivity == "taxicab":
@@ -700,42 +667,39 @@ def fill_holes(im, connectivity='chessboard'):
     
     return i
 
-def fill_noisy_holes(im, size=1, d=3):
-    """Remove noisy holes from binary image
+
+def fill_holes_cupy(im, connectivity='chessboard'):
+    """Remove isolated solid parts (value=1) not touching the borders (GPU version)
     
-    Two implementations:
-    - GPU: uses CuPy with cupyx.scipy.ndimage
-    - CPU: uses scipy.ndimage with Numba optimization
+    Uses CuPy with cupyx.scipy.ndimage.
     """
-    # Try CuPy first (GPU)
-    try:
-        import cupy as cp
-        from cupyx.scipy.ndimage import binary_dilation as cnd_bd, binary_erosion as cnd_be, label as cnd_label, sum as cnd_sum, generate_binary_structure as cnd_gen_struct
-        
-        if cp.cuda.is_available():
-            im_cp = cp.asarray(im)
-            se = cnd_gen_struct(3, d)
-            
-            # Dilation to close the holes connected to the background
-            dil = cnd_bd(im_cp, iterations=size, structure=se, border_value=0)
-            
-            # Identification of the connected components connected to the borders
-            invert = cp.where(dil, 0, 1)
-            label, nCC = cnd_label(invert)
-            
-            # Only the largest in volume is kept, the other CCs are removed
-            if nCC > 1:
-                volumes = cnd_sum(invert, labels=label, index=cp.arange(1, nCC+1))
-                i = cp.where(label == cp.argmax(volumes) + 1, 0, 1)
-            else:
-                i = invert
-            
-            final = cnd_be(i, iterations=size, structure=se, border_value=1)
-            return cp.asnumpy(final.astype(cp.uint8))
-    except (ImportError, AttributeError):
-        pass
+    import cupy as cp
+    from cupyx.scipy.ndimage import binary_fill_holes as cnd_bfh, label as cnd_label, sum as cnd_sum, generate_binary_structure as cnd_gen_struct
     
-    # CPU version
+    im_cp = cp.asarray(im)
+    
+    if connectivity == "chessboard":
+        se = cnd_gen_struct(im_cp.ndim, im_cp.ndim)
+    elif connectivity == "taxicab":
+        se = cnd_gen_struct(im_cp.ndim, 1)
+    else:
+        se = cnd_gen_struct(im_cp.ndim, im_cp.ndim)
+    
+    i = cp.where(im_cp, 0, 1).astype(cp.uint8)
+    i = cnd_bfh(i, structure=se)
+    i = cp.where(i, 0, 1).astype(cp.uint8)
+    
+    labels, nCC = cnd_label(i, structure=se)
+    
+    if nCC > 1:
+        volumes = cnd_sum(i, labels=labels, index=cp.arange(1, nCC+1))
+        max_vol_idx = cp.argmax(volumes)
+        i = cp.where(labels == max_vol_idx + 1, 1, 0).astype(cp.uint8)
+    
+    return cp.asnumpy(i)
+
+def fill_noisy_holes(im, size=1, d=3):
+    """Remove noisy holes from binary image (CPU version)"""
     se = nd.generate_binary_structure(3, d)
     
     # Dilation to close the holes connected to the background
@@ -756,44 +720,40 @@ def fill_noisy_holes(im, size=1, d=3):
     
     return final.astype(np.uint8)
 
+
+def fill_noisy_holes_cupy(im, size=1, d=3):
+    """Remove noisy holes from binary image (GPU version)
+    
+    Uses CuPy with cupyx.scipy.ndimage.
+    """
+    import cupy as cp
+    from cupyx.scipy.ndimage import binary_dilation as cnd_bd, binary_erosion as cnd_be, label as cnd_label, sum as cnd_sum, generate_binary_structure as cnd_gen_struct
+    
+    im_cp = cp.asarray(im)
+    se = cnd_gen_struct(3, d)
+    
+    # Dilation to close the holes connected to the background
+    dil = cnd_bd(im_cp, iterations=size, structure=se, border_value=0)
+    
+    # Identification of the connected components connected to the borders
+    invert = cp.where(dil, 0, 1)
+    label, nCC = cnd_label(invert)
+    
+    # Only the largest in volume is kept, the other CCs are removed
+    if nCC > 1:
+        volumes = cnd_sum(invert, labels=label, index=cp.arange(1, nCC+1))
+        i = cp.where(label == cp.argmax(volumes) + 1, 0, 1)
+    else:
+        i = invert
+    
+    final = cnd_be(i, iterations=size, structure=se, border_value=1)
+    return cp.asnumpy(final.astype(cp.uint8))
+
 def _infrec(im, marker, connectivity="chessboard"):
     """
     input: conditionning image, marker image, sesize (int or tuple, default=(3,3,3))
-    output: reconstruted image
-    
-    Two implementations:
-    - GPU: uses CuPy with cupyx.ndimage
-    - CPU: uses Numba-optimized iterative reconstruction
+    output: reconstruted image (CPU version)
     """
-    # Try CuPy first (GPU)
-    try:
-        import cupy as cp
-        from cupyx import ndimage as cnd
-        
-        if cp.cuda.is_available():
-            im_cp = cp.asarray(im)
-            marker_cp = cp.asarray(marker)
-            
-            if connectivity == "chessboard":
-                se = cnd.generate_binary_structure(im_cp.ndim, im_cp.ndim)
-            elif connectivity == "taxicab":
-                se = cnd.generate_binary_structure(im_cp.ndim, 1)
-            else:
-                se = cnd.generate_binary_structure(im_cp.ndim, im_cp.ndim)
-            
-            # CuPy reconstruction via iterative dilation
-            while True:
-                temp = marker_cp.copy()
-                marker_cp = cnd.maximum_filter(marker_cp, footprint=se)
-                marker_cp = cp.minimum(marker_cp, im_cp)
-                if cp.array_equal(marker_cp, temp):
-                    break
-            
-            return cp.asnumpy(marker_cp)
-    except (ImportError, AttributeError):
-        pass
-    
-    # CPU version with Numba optimization
     if connectivity == "chessboard":
         se = nd.generate_binary_structure(im.ndim, im.ndim)
     elif connectivity == "taxicab":
@@ -814,44 +774,42 @@ def _infrec(im, marker, connectivity="chessboard"):
     
     return marker
 
+
+def _infrec_cupy(im, marker, connectivity="chessboard"):
+    """
+    input: conditionning image, marker image, sesize (int or tuple, default=(3,3,3))
+    output: reconstruted image (GPU version)
+    
+    Uses CuPy with cupyx.scipy.ndimage.
+    """
+    import cupy as cp
+    from cupyx.scipy.ndimage import maximum_filter as cnd_mf, generate_binary_structure as cnd_gen_struct
+    
+    im_cp = cp.asarray(im)
+    marker_cp = cp.asarray(marker)
+    
+    if connectivity == "chessboard":
+        se = cnd_gen_struct(im_cp.ndim, im_cp.ndim)
+    elif connectivity == "taxicab":
+        se = cnd_gen_struct(im_cp.ndim, 1)
+    else:
+        se = cnd_gen_struct(im_cp.ndim, im_cp.ndim)
+    
+    # CuPy reconstruction via iterative dilation
+    while True:
+        temp = marker_cp.copy()
+        marker_cp = cnd_mf(marker_cp, footprint=se)
+        marker_cp = cp.minimum(marker_cp, im_cp)
+        if cp.array_equal(marker_cp, temp):
+            break
+    
+    return cp.asnumpy(marker_cp)
+
 def _suprec(im, marker, connectivity="chessboard"):
     """
     input: conditionning image, marker image, size (int or tuple, default=3)
-    output: reconstruted image
-    
-    Two implementations:
-    - GPU: uses CuPy with cupyx.ndimage
-    - CPU: uses optimized iterative reconstruction
+    output: reconstruted image (CPU version)
     """
-    # Try CuPy first (GPU)
-    try:
-        import cupy as cp
-        from cupyx import ndimage as cnd
-        
-        if cp.cuda.is_available():
-            im_cp = cp.asarray(im)
-            marker_cp = cp.asarray(marker)
-            
-            if connectivity == "chessboard":
-                se = cnd.generate_binary_structure(im_cp.ndim, im_cp.ndim)
-            elif connectivity == "taxicab":
-                se = cnd.generate_binary_structure(im_cp.ndim, 1)
-            else:
-                se = cnd.generate_binary_structure(im_cp.ndim, im_cp.ndim)
-            
-            # CuPy reconstruction via iterative dilation
-            while True:
-                temp = marker_cp.copy()
-                marker_cp = cnd.minimum_filter(marker_cp, footprint=se)
-                marker_cp = cp.maximum(marker_cp, im_cp)
-                if cp.array_equal(marker_cp, temp):
-                    break
-            
-            return cp.asnumpy(marker_cp)
-    except (ImportError, AttributeError):
-        pass
-    
-    # CPU version
     if connectivity == "chessboard":
         se = nd.generate_binary_structure(im.ndim, im.ndim)
     elif connectivity == "taxicab":
@@ -871,53 +829,72 @@ def _suprec(im, marker, connectivity="chessboard"):
     
     return marker
 
+
+def _suprec_cupy(im, marker, connectivity="chessboard"):
+    """
+    input: conditionning image, marker image, size (int or tuple, default=3)
+    output: reconstruted image (GPU version)
+    
+    Uses CuPy with cupyx.scipy.ndimage.
+    """
+    import cupy as cp
+    from cupyx.scipy.ndimage import minimum_filter as cnd_mf, generate_binary_structure as cnd_gen_struct
+    
+    im_cp = cp.asarray(im)
+    marker_cp = cp.asarray(marker)
+    
+    if connectivity == "chessboard":
+        se = cnd_gen_struct(im_cp.ndim, im_cp.ndim)
+    elif connectivity == "taxicab":
+        se = cnd_gen_struct(im_cp.ndim, 1)
+    else:
+        se = cnd_gen_struct(im_cp.ndim, im_cp.ndim)
+    
+    # CuPy reconstruction via iterative dilation
+    while True:
+        temp = marker_cp.copy()
+        marker_cp = cnd_mf(marker_cp, footprint=se)
+        marker_cp = cp.maximum(marker_cp, im_cp)
+        if cp.array_equal(marker_cp, temp):
+            break
+    
+    return cp.asnumpy(marker_cp)
+
 def openrec(im, se, connectivity="chessboard"):
-    """
-    Opening by reconstruction.
-    
-    Two implementations:
-    - GPU: uses CuPy
-    - CPU: uses scipy.ndimage
-    """
-    # Try CuPy first (GPU)
-    try:
-        import cupy as cp
-        from cupyx import ndimage as cnd
-        
-        if cp.cuda.is_available():
-            im_cp = cp.asarray(im)
-            se_cp = cp.asarray(se) if not isinstance(se, cp.ndarray) else se
-            ero = cnd.minimum_filter(im_cp, footprint=se_cp)
-            return _infrec(im_cp, ero, connectivity)
-    except (ImportError, AttributeError):
-        pass
-    
-    # CPU version
+    """Opening by reconstruction (CPU version)"""
     ero = nd.minimum_filter(im, footprint=se)
     return _infrec(im, ero, connectivity)
 
 
+def openrec_cupy(im, se, connectivity="chessboard"):
+    """Opening by reconstruction (GPU version)
+    
+    Uses CuPy with cupyx.scipy.ndimage.
+    """
+    import cupy as cp
+    from cupyx.scipy.ndimage import minimum_filter as cnd_mf
+    
+    im_cp = cp.asarray(im)
+    se_cp = cp.asarray(se) if not isinstance(se, cp.ndarray) else se
+    ero = cnd_mf(im_cp, footprint=se_cp)
+    return _infrec_cupy(im_cp, ero, connectivity)
+
+
 def closerec(im, se, connectivity="chessboard"):
-    """
-    Closing by reconstruction.
-    
-    Two implementations:
-    - GPU: uses CuPy
-    - CPU: uses scipy.ndimage
-    """
-    # Try CuPy first (GPU)
-    try:
-        import cupy as cp
-        from cupyx import ndimage as cnd
-        
-        if cp.cuda.is_available():
-            im_cp = cp.asarray(im)
-            se_cp = cp.asarray(se) if not isinstance(se, cp.ndarray) else se
-            dil = cnd.maximum_filter(im_cp, footprint=se_cp)
-            return _suprec(im_cp, dil, connectivity)
-    except (ImportError, AttributeError):
-        pass
-    
-    # CPU version
+    """Closing by reconstruction (CPU version)"""
     dil = nd.maximum_filter(im, footprint=se)
     return _suprec(im, dil, connectivity)
+
+
+def closerec_cupy(im, se, connectivity="chessboard"):
+    """Closing by reconstruction (GPU version)
+    
+    Uses CuPy with cupyx.scipy.ndimage.
+    """
+    import cupy as cp
+    from cupyx.scipy.ndimage import maximum_filter as cnd_mf
+    
+    im_cp = cp.asarray(im)
+    se_cp = cp.asarray(se) if not isinstance(se, cp.ndarray) else se
+    dil = cnd_mf(im_cp, footprint=se_cp)
+    return _suprec_cupy(im_cp, dil, connectivity)
