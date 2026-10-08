@@ -380,84 +380,54 @@ def anisotropic_diffusion(img, dt=0.0625, it=10, conductance=2,
     return work.astype(img.dtype)
 
 
-# def regmin(f,h=1,connectivity="chessboard"):
+def regmin(f, h=1, connectivity="chessboard"):
+    """Returns image of regional minima (h-dominos) or h-domes if h>1 (CPU version).
 
-#     """Returns image of regional minima or h-domes if h>1
-#     Connectivity is implied by the chosen structuring element
-#     """
+    regmin(f, h) = (suprec(f, f+h) - f > 0)
 
-#     if h<1:
-#             print ("h must be >=1 ! I have set it to 1 to avoid problems...")
-#             h=1
+    Equivalent to:  reconstruction(f+h, f, method='erosion') - f > 0   (skimage)
+    Uses the scipy-based _suprec (no mahotas/skimage dependency).
 
-#     if connectivity == "chessboard":
-#         se = nd.generate_binary_structure(f.ndim, f.ndim)
-#     elif connectivity == "taxicab":
-#         se = nd.generate_binary_structure(f.ndim, 1)
-#     else:
-#         print("regmin Error : unauthorized value for connectivity - set to default value (chessboard)")
-#         se = nd.generate_binary_structure(f.ndim, f.ndim)
+    Parameters:
+    -----------
+    f : numpy array
+        Input image
+    h : int, optional
+        Threshold (default: 1). If h>1, returns h-dominos.
+    connectivity : str, optional
+        'chessboard' or 'taxicab' (default: 'chessboard')
+    """
+    if h < 1:
+        h = 1
+    f_i = f.astype(np.int32)
+    fplus = np.clip(f_i + h, np.iinfo(np.int32).min, np.iinfo(np.int32).max)
+    g = _suprec(f_i, fplus, connectivity).astype(np.int32) - f_i
+    return (g > 0).astype(np.uint8)
 
-#     if h == 1:
-#         try:
-#             import mahotas
-#             return mahotas.regmin(f, se).astype(np.uint8)
-#         except ImportError:
-#             pass
 
-#     try:
-#         from skimage.morphology import reconstruction
-#         seed = f + h
-#         eroded = reconstruction(seed, f, method='erosion')
-#         return (eroded - f).astype(np.uint8)
+def regmax(f, h=1, connectivity="chessboard"):
+    """Returns image of regional maxima (h-domes) or h-dominos if h>1 (CPU version).
 
-#     except ImportError:
-#         pass
+    regmax(f, h) = (f - infrec(f, f-h) > 0)
 
-#     fplus = np.clip(f.astype(np.int)+h,np.iinfo(np.int).min, np.iinfo(np.int).max)
-#     g = np.clip(_suprec(f,fplus,connectivity).astype(np.int) - f, np.iinfo(np.int).min, np.iinfo(np.int).max)
+    Equivalent to:  f - reconstruction(f-h, f, method='dilation') > 0   (skimage)
+    Uses the scipy-based _infrec (no mahotas/skimage dependency).
 
-#     return (g>0).astype(np.uint8)#.astype(np.uint8)#np.maximum(1<=g, (0 <= f) & (f <= 0)).astype(np.uint8)
-
-# def regmax(f,h=1,connectivity="chessboard"):
-
-#     """Returns image of regional maxima or h-domes if h>1
-#     Connectivity is implied by the chosen structuring element
-#     """
-
-#     if h<1:
-#             print ("h must be >=1 ! I have set it to 1 to avoid problems...")
-#             h=1
-
-#     if connectivity=="chessboard":
-#         se=nd.generate_binary_structure(f.ndim,f.ndim)
-#     elif connectivity=="taxicab":
-#         se=nd.generate_binary_structure(f.ndim,1)
-#     else:
-#         print ("regmax Error : unauthorized value for connectivity - set to default value (chessboard)")
-#         se=nd.generate_binary_structure(f.ndim,f.ndim)
-
-#     if h==1:
-#         try:
-#             import mahotas
-#             return mahotas.regmax(f,se).astype(np.uint8)
-#         except ImportError:
-#             pass
-
-#     try:
-#         from skimage.morphology import reconstruction
-#         seed = f - h
-#         dilated = reconstruction(seed, f, method='dilation')
-#         return  (f - dilated).astype(np.uint8)
-
-#     except ImportError:
-#         pass
-
-#     fminus = np.clip(f.astype(np.int)-h,np.iinfo(np.int).min, np.iinfo(np.int).max)
-
-#     g = np.clip(f.astype(np.int) - _infrec(f,fminus,connectivity).astype(np.int) , np.iinfo(np.int).min, np.iinfo(np.int).max)
-
-#     return (g>0).astype(np.uint8)
+    Parameters:
+    -----------
+    f : numpy array
+        Input image
+    h : int, optional
+        Threshold (default: 1). If h>1, returns h-domes.
+    connectivity : str, optional
+        'chessboard' or 'taxicab' (default: 'chessboard')
+    """
+    if h < 1:
+        h = 1
+    f_i = f.astype(np.int32)
+    fminus = np.clip(f_i - h, np.iinfo(np.int32).min, np.iinfo(np.int32).max)
+    g = f_i - _infrec(f_i, fminus, connectivity).astype(np.int32)
+    return (g > 0).astype(np.uint8)
 
 
 @njit(cache=True, fastmath=True, parallel=True, nogil=True)
@@ -859,6 +829,176 @@ def _suprec_cupy(im, marker, connectivity="chessboard"):
             break
     
     return cp.asnumpy(marker_cp)
+
+
+# ---------------------------------------------------------------------------
+# Numba kernels for morphological reconstruction (CPU)
+# ---------------------------------------------------------------------------
+#
+# The scipy-based _infrec/_suprec run a Python while-loop that calls
+# nd.maximum_filter / nd.minimum_filter (C) each iteration. The per-iteration
+# Python overhead can dominate when the number of iterations is large. The
+# kernels below implement the same filters in pure Numba (parallel over the
+# first axis) so the whole reconstruction stays in compiled code.
+
+
+@njit(cache=True, parallel=True, fastmath=True)
+def _max_filter_numba(img, se):
+    """Local maximum over a boolean footprint `se` (3-D). Parallel over z."""
+    out = np.empty_like(img)
+    nz, ny, nx = se.shape
+    oz, oy, ox = nz // 2, ny // 2, nx // 2
+    for z in prange(img.shape[0]):
+        for y in range(img.shape[1]):
+            for x in range(img.shape[2]):
+                mx = img[z, y, x]  # centre pixel, always part of se
+                for dz in range(nz):
+                    zz = z + dz - oz
+                    if zz < 0 or zz >= img.shape[0]:
+                        continue
+                    for dy in range(ny):
+                        yy = y + dy - oy
+                        if yy < 0 or yy >= img.shape[1]:
+                            continue
+                        for dx in range(nx):
+                            xx = x + dx - ox
+                            if xx < 0 or xx >= img.shape[2]:
+                                continue
+                            if se[dz, dy, dx]:
+                                v = img[zz, yy, xx]
+                                if v > mx:
+                                    mx = v
+                out[z, y, x] = mx
+    return out
+
+
+@njit(cache=True, parallel=True, fastmath=True)
+def _min_filter_numba(img, se):
+    """Local minimum over a boolean footprint `se` (3-D). Parallel over z."""
+    out = np.empty_like(img)
+    nz, ny, nx = se.shape
+    oz, oy, ox = nz // 2, ny // 2, nx // 2
+    for z in prange(img.shape[0]):
+        for y in range(img.shape[1]):
+            for x in range(img.shape[2]):
+                mn = img[z, y, x]  # centre pixel, always part of se
+                for dz in range(nz):
+                    zz = z + dz - oz
+                    if zz < 0 or zz >= img.shape[0]:
+                        continue
+                    for dy in range(ny):
+                        yy = y + dy - oy
+                        if yy < 0 or yy >= img.shape[1]:
+                            continue
+                        for dx in range(nx):
+                            xx = x + dx - ox
+                            if xx < 0 or xx >= img.shape[2]:
+                                continue
+                            if se[dz, dy, dx]:
+                                v = img[zz, yy, xx]
+                                if v < mn:
+                                    mn = v
+                out[z, y, x] = mn
+    return out
+
+
+@njit(cache=True, parallel=True)
+def _infrec_numba(im, marker, se):
+    """Infimum reconstruction in pure Numba (marker <- min(dilate(marker), im))."""
+    max_iter = 1000
+    iteration = 0
+    while iteration < max_iter:
+        temp = marker.copy()
+        marker = _max_filter_numba(marker, se)
+        marker = np.minimum(marker, im)
+        if np.array_equal(marker, temp):
+            break
+        iteration += 1
+    return marker
+
+
+@njit(cache=True, parallel=True)
+def _suprec_numba(im, marker, se):
+    """Supremum reconstruction in pure Numba (marker <- max(erode(marker), im))."""
+    max_iter = 1000
+    iteration = 0
+    while iteration < max_iter:
+        temp = marker.copy()
+        marker = _min_filter_numba(marker, se)
+        marker = np.maximum(marker, im)
+        if np.array_equal(marker, temp):
+            break
+        iteration += 1
+    return marker
+
+
+def _make_se(f, connectivity):
+    """Build the binary structuring element for a given connectivity."""
+    if connectivity == "chessboard":
+        return nd.generate_binary_structure(f.ndim, f.ndim)
+    elif connectivity == "taxicab":
+        return nd.generate_binary_structure(f.ndim, 1)
+    else:
+        return nd.generate_binary_structure(f.ndim, f.ndim)
+
+
+def regmin_numba(f, h=1, connectivity="chessboard"):
+    """Regional minima / h-dominos, Numba implementation (CPU).
+
+    Same definition as regmin but the reconstruction runs in pure Numba
+    (no scipy per-iteration call).
+    """
+    if h < 1:
+        h = 1
+    se = _make_se(f, connectivity)
+    f_i = f.astype(np.int32)
+    fplus = np.clip(f_i + h, np.iinfo(np.int32).min, np.iinfo(np.int32).max)
+    g = _suprec_numba(f_i, fplus, se).astype(np.int32) - f_i
+    return (g > 0).astype(np.uint8)
+
+
+def regmax_numba(f, h=1, connectivity="chessboard"):
+    """Regional maxima / h-domes, Numba implementation (CPU).
+
+    Same definition as regmax but the reconstruction runs in pure Numba
+    (no scipy per-iteration call).
+    """
+    if h < 1:
+        h = 1
+    se = _make_se(f, connectivity)
+    f_i = f.astype(np.int32)
+    fminus = np.clip(f_i - h, np.iinfo(np.int32).min, np.iinfo(np.int32).max)
+    g = f_i - _infrec_numba(f_i, fminus, se).astype(np.int32)
+    return (g > 0).astype(np.uint8)
+
+
+def regmin_cupy(f, h=1, connectivity="chessboard"):
+    """Regional minima / h-dominos (GPU version).
+
+    regmin(f, h) = (suprec_cupy(f, f+h) - f > 0)
+    Uses CuPy with cupyx.scipy.ndimage.
+    """
+    if h < 1:
+        h = 1
+    f_i = f.astype(np.int32)
+    fplus = np.clip(f_i + h, np.iinfo(np.int32).min, np.iinfo(np.int32).max)
+    g = _suprec_cupy(f_i, fplus, connectivity).astype(np.int32) - f_i
+    return (g > 0).astype(np.uint8)
+
+
+def regmax_cupy(f, h=1, connectivity="chessboard"):
+    """Regional maxima / h-domes (GPU version).
+
+    regmax(f, h) = (f - infrec_cupy(f, f-h) > 0)
+    Uses CuPy with cupyx.scipy.ndimage.
+    """
+    if h < 1:
+        h = 1
+    f_i = f.astype(np.int32)
+    fminus = np.clip(f_i - h, np.iinfo(np.int32).min, np.iinfo(np.int32).max)
+    g = f_i - _infrec_cupy(f_i, fminus, connectivity).astype(np.int32)
+    return (g > 0).astype(np.uint8)
+
 
 def openrec(im, se, connectivity="chessboard"):
     """Opening by reconstruction (CPU version)"""
