@@ -12,7 +12,7 @@
 import importlib
 import warnings
 
-_SUBMODULES = ("io", "filters", "vizu", "utils", "analysis")
+_SUBMODULES = ("io", "ops", "filters", "vizu", "utils", "analysis")
 
 for _name in _SUBMODULES:
     try:

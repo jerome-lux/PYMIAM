@@ -24,6 +24,10 @@
 import scipy.ndimage as nd
 import numpy as np
 
+# Morphological reconstruction primitives (infrec / suprec, CPU+GPU) now live
+# in pymiam.ops; filters only builds higher-level filters on top of them.
+from pymiam import ops
+
 # numba is an optional dependency (extras_require['kernels']):
 # imported under a guard so that the rest of the module -- and
 # `import pymiam` -- keep working without it. The diffusion
@@ -386,7 +390,7 @@ def regmin(f, h=1, connectivity="chessboard"):
     regmin(f, h) = (suprec(f, f+h) - f > 0)
 
     Equivalent to:  reconstruction(f+h, f, method='erosion') - f > 0   (skimage)
-    Uses the scipy-based _suprec (no mahotas/skimage dependency).
+    Uses ops.suprec (Numba, CPU).
 
     Parameters:
     -----------
@@ -401,7 +405,7 @@ def regmin(f, h=1, connectivity="chessboard"):
         h = 1
     f_i = f.astype(np.int32)
     fplus = np.clip(f_i + h, np.iinfo(np.int32).min, np.iinfo(np.int32).max)
-    g = _suprec(f_i, fplus, connectivity).astype(np.int32) - f_i
+    g = ops.suprec(f_i, fplus, connectivity).astype(np.int32) - f_i
     return (g > 0).astype(np.uint8)
 
 
@@ -411,7 +415,7 @@ def regmax(f, h=1, connectivity="chessboard"):
     regmax(f, h) = (f - infrec(f, f-h) > 0)
 
     Equivalent to:  f - reconstruction(f-h, f, method='dilation') > 0   (skimage)
-    Uses the scipy-based _infrec (no mahotas/skimage dependency).
+    Uses ops.infrec (Numba, CPU).
 
     Parameters:
     -----------
@@ -426,7 +430,7 @@ def regmax(f, h=1, connectivity="chessboard"):
         h = 1
     f_i = f.astype(np.int32)
     fminus = np.clip(f_i - h, np.iinfo(np.int32).min, np.iinfo(np.int32).max)
-    g = f_i - _infrec(f_i, fminus, connectivity).astype(np.int32)
+    g = f_i - ops.infrec(f_i, fminus, connectivity).astype(np.int32)
     return (g > 0).astype(np.uint8)
 
 
@@ -719,228 +723,6 @@ def fill_noisy_holes_cupy(im, size=1, d=3):
     final = cnd_be(i, iterations=size, structure=se, border_value=1)
     return cp.asnumpy(final.astype(cp.uint8))
 
-def _infrec(im, marker, connectivity="chessboard"):
-    """
-    input: conditionning image, marker image, sesize (int or tuple, default=(3,3,3))
-    output: reconstruted image (CPU version)
-    """
-    if connectivity == "chessboard":
-        se = nd.generate_binary_structure(im.ndim, im.ndim)
-    elif connectivity == "taxicab":
-        se = nd.generate_binary_structure(im.ndim, 1)
-    else:
-        se = nd.generate_binary_structure(im.ndim, im.ndim)
-    
-    # Use a faster convergence check
-    temp = np.zeros_like(marker)
-    max_iter = 1000  # Safety limit
-    iteration = 0
-    
-    while not np.array_equal(marker, temp) and iteration < max_iter:
-        temp = marker.copy()
-        marker = nd.maximum_filter(marker, footprint=se)
-        marker = np.minimum(marker, im)
-        iteration += 1
-    
-    return marker
-
-
-def _infrec_cupy(im, marker, connectivity="chessboard"):
-    """
-    input: conditionning image, marker image, sesize (int or tuple, default=(3,3,3))
-    output: reconstruted image (GPU version)
-    
-    Uses CuPy with cupyx.scipy.ndimage.
-    """
-    import cupy as cp
-    from cupyx.scipy.ndimage import maximum_filter as cnd_mf, generate_binary_structure as cnd_gen_struct
-    
-    im_cp = cp.asarray(im)
-    marker_cp = cp.asarray(marker)
-    
-    if connectivity == "chessboard":
-        se = cnd_gen_struct(im_cp.ndim, im_cp.ndim)
-    elif connectivity == "taxicab":
-        se = cnd_gen_struct(im_cp.ndim, 1)
-    else:
-        se = cnd_gen_struct(im_cp.ndim, im_cp.ndim)
-    
-    # CuPy reconstruction via iterative dilation
-    while True:
-        temp = marker_cp.copy()
-        marker_cp = cnd_mf(marker_cp, footprint=se)
-        marker_cp = cp.minimum(marker_cp, im_cp)
-        if cp.array_equal(marker_cp, temp):
-            break
-    
-    return cp.asnumpy(marker_cp)
-
-def _suprec(im, marker, connectivity="chessboard"):
-    """
-    input: conditionning image, marker image, size (int or tuple, default=3)
-    output: reconstruted image (CPU version)
-    """
-    if connectivity == "chessboard":
-        se = nd.generate_binary_structure(im.ndim, im.ndim)
-    elif connectivity == "taxicab":
-        se = nd.generate_binary_structure(im.ndim, 1)
-    else:
-        se = nd.generate_binary_structure(im.ndim, im.ndim)
-    
-    temp = np.zeros_like(marker)
-    max_iter = 1000
-    iteration = 0
-    
-    while not np.array_equal(marker, temp) and iteration < max_iter:
-        temp = marker.copy()
-        marker = nd.minimum_filter(marker, footprint=se)
-        marker = np.maximum(marker, im)
-        iteration += 1
-    
-    return marker
-
-
-def _suprec_cupy(im, marker, connectivity="chessboard"):
-    """
-    input: conditionning image, marker image, size (int or tuple, default=3)
-    output: reconstruted image (GPU version)
-    
-    Uses CuPy with cupyx.scipy.ndimage.
-    """
-    import cupy as cp
-    from cupyx.scipy.ndimage import minimum_filter as cnd_mf, generate_binary_structure as cnd_gen_struct
-    
-    im_cp = cp.asarray(im)
-    marker_cp = cp.asarray(marker)
-    
-    if connectivity == "chessboard":
-        se = cnd_gen_struct(im_cp.ndim, im_cp.ndim)
-    elif connectivity == "taxicab":
-        se = cnd_gen_struct(im_cp.ndim, 1)
-    else:
-        se = cnd_gen_struct(im_cp.ndim, im_cp.ndim)
-    
-    # CuPy reconstruction via iterative dilation
-    while True:
-        temp = marker_cp.copy()
-        marker_cp = cnd_mf(marker_cp, footprint=se)
-        marker_cp = cp.maximum(marker_cp, im_cp)
-        if cp.array_equal(marker_cp, temp):
-            break
-    
-    return cp.asnumpy(marker_cp)
-
-
-# ---------------------------------------------------------------------------
-# Numba kernels for morphological reconstruction (CPU)
-# ---------------------------------------------------------------------------
-#
-# The scipy-based _infrec/_suprec run a Python while-loop that calls
-# nd.maximum_filter / nd.minimum_filter (C) each iteration. The per-iteration
-# Python overhead can dominate when the number of iterations is large. The
-# kernels below implement the same filters in pure Numba (parallel over the
-# first axis) so the whole reconstruction stays in compiled code.
-
-
-@njit(cache=True, parallel=True, fastmath=True)
-def _max_filter_numba(img, se):
-    """Local maximum over a boolean footprint `se` (3-D). Parallel over z."""
-    out = np.empty_like(img)
-    nz, ny, nx = se.shape
-    oz, oy, ox = nz // 2, ny // 2, nx // 2
-    for z in prange(img.shape[0]):
-        for y in range(img.shape[1]):
-            for x in range(img.shape[2]):
-                mx = img[z, y, x]  # centre pixel, always part of se
-                for dz in range(nz):
-                    zz = z + dz - oz
-                    if zz < 0 or zz >= img.shape[0]:
-                        continue
-                    for dy in range(ny):
-                        yy = y + dy - oy
-                        if yy < 0 or yy >= img.shape[1]:
-                            continue
-                        for dx in range(nx):
-                            xx = x + dx - ox
-                            if xx < 0 or xx >= img.shape[2]:
-                                continue
-                            if se[dz, dy, dx]:
-                                v = img[zz, yy, xx]
-                                if v > mx:
-                                    mx = v
-                out[z, y, x] = mx
-    return out
-
-
-@njit(cache=True, parallel=True, fastmath=True)
-def _min_filter_numba(img, se):
-    """Local minimum over a boolean footprint `se` (3-D). Parallel over z."""
-    out = np.empty_like(img)
-    nz, ny, nx = se.shape
-    oz, oy, ox = nz // 2, ny // 2, nx // 2
-    for z in prange(img.shape[0]):
-        for y in range(img.shape[1]):
-            for x in range(img.shape[2]):
-                mn = img[z, y, x]  # centre pixel, always part of se
-                for dz in range(nz):
-                    zz = z + dz - oz
-                    if zz < 0 or zz >= img.shape[0]:
-                        continue
-                    for dy in range(ny):
-                        yy = y + dy - oy
-                        if yy < 0 or yy >= img.shape[1]:
-                            continue
-                        for dx in range(nx):
-                            xx = x + dx - ox
-                            if xx < 0 or xx >= img.shape[2]:
-                                continue
-                            if se[dz, dy, dx]:
-                                v = img[zz, yy, xx]
-                                if v < mn:
-                                    mn = v
-                out[z, y, x] = mn
-    return out
-
-
-@njit(cache=True, parallel=True)
-def _infrec_numba(im, marker, se):
-    """Infimum reconstruction in pure Numba (marker <- min(dilate(marker), im))."""
-    max_iter = 1000
-    iteration = 0
-    while iteration < max_iter:
-        temp = marker.copy()
-        marker = _max_filter_numba(marker, se)
-        marker = np.minimum(marker, im)
-        if np.array_equal(marker, temp):
-            break
-        iteration += 1
-    return marker
-
-
-@njit(cache=True, parallel=True)
-def _suprec_numba(im, marker, se):
-    """Supremum reconstruction in pure Numba (marker <- max(erode(marker), im))."""
-    max_iter = 1000
-    iteration = 0
-    while iteration < max_iter:
-        temp = marker.copy()
-        marker = _min_filter_numba(marker, se)
-        marker = np.maximum(marker, im)
-        if np.array_equal(marker, temp):
-            break
-        iteration += 1
-    return marker
-
-
-def _make_se(f, connectivity):
-    """Build the binary structuring element for a given connectivity."""
-    if connectivity == "chessboard":
-        return nd.generate_binary_structure(f.ndim, f.ndim)
-    elif connectivity == "taxicab":
-        return nd.generate_binary_structure(f.ndim, 1)
-    else:
-        return nd.generate_binary_structure(f.ndim, f.ndim)
-
 
 def regmin_numba(f, h=1, connectivity="chessboard"):
     """Regional minima / h-dominos, Numba implementation (CPU).
@@ -950,10 +732,9 @@ def regmin_numba(f, h=1, connectivity="chessboard"):
     """
     if h < 1:
         h = 1
-    se = _make_se(f, connectivity)
     f_i = f.astype(np.int32)
     fplus = np.clip(f_i + h, np.iinfo(np.int32).min, np.iinfo(np.int32).max)
-    g = _suprec_numba(f_i, fplus, se).astype(np.int32) - f_i
+    g = ops.suprec(f_i, fplus, connectivity).astype(np.int32) - f_i
     return (g > 0).astype(np.uint8)
 
 
@@ -965,10 +746,9 @@ def regmax_numba(f, h=1, connectivity="chessboard"):
     """
     if h < 1:
         h = 1
-    se = _make_se(f, connectivity)
     f_i = f.astype(np.int32)
     fminus = np.clip(f_i - h, np.iinfo(np.int32).min, np.iinfo(np.int32).max)
-    g = f_i - _infrec_numba(f_i, fminus, se).astype(np.int32)
+    g = f_i - ops.infrec(f_i, fminus, connectivity).astype(np.int32)
     return (g > 0).astype(np.uint8)
 
 
@@ -982,7 +762,7 @@ def regmin_cupy(f, h=1, connectivity="chessboard"):
         h = 1
     f_i = f.astype(np.int32)
     fplus = np.clip(f_i + h, np.iinfo(np.int32).min, np.iinfo(np.int32).max)
-    g = _suprec_cupy(f_i, fplus, connectivity).astype(np.int32) - f_i
+    g = ops.suprec_cupy(f_i, fplus, connectivity).astype(np.int32) - f_i
     return (g > 0).astype(np.uint8)
 
 
@@ -996,14 +776,14 @@ def regmax_cupy(f, h=1, connectivity="chessboard"):
         h = 1
     f_i = f.astype(np.int32)
     fminus = np.clip(f_i - h, np.iinfo(np.int32).min, np.iinfo(np.int32).max)
-    g = f_i - _infrec_cupy(f_i, fminus, connectivity).astype(np.int32)
+    g = f_i - ops.infrec_cupy(f_i, fminus, connectivity).astype(np.int32)
     return (g > 0).astype(np.uint8)
 
 
 def openrec(im, se, connectivity="chessboard"):
     """Opening by reconstruction (CPU version)"""
     ero = nd.minimum_filter(im, footprint=se)
-    return _infrec(im, ero, connectivity)
+    return ops.infrec(im, ero, connectivity)
 
 
 def openrec_cupy(im, se, connectivity="chessboard"):
@@ -1017,13 +797,13 @@ def openrec_cupy(im, se, connectivity="chessboard"):
     im_cp = cp.asarray(im)
     se_cp = cp.asarray(se) if not isinstance(se, cp.ndarray) else se
     ero = cnd_mf(im_cp, footprint=se_cp)
-    return _infrec_cupy(im_cp, ero, connectivity)
+    return ops.infrec_cupy(im_cp, ero, connectivity)
 
 
 def closerec(im, se, connectivity="chessboard"):
     """Closing by reconstruction (CPU version)"""
     dil = nd.maximum_filter(im, footprint=se)
-    return _suprec(im, dil, connectivity)
+    return ops.suprec(im, dil, connectivity)
 
 
 def closerec_cupy(im, se, connectivity="chessboard"):
@@ -1037,4 +817,4 @@ def closerec_cupy(im, se, connectivity="chessboard"):
     im_cp = cp.asarray(im)
     se_cp = cp.asarray(se) if not isinstance(se, cp.ndarray) else se
     dil = cnd_mf(im_cp, footprint=se_cp)
-    return _suprec_cupy(im_cp, dil, connectivity)
+    return ops.suprec_cupy(im_cp, dil, connectivity)

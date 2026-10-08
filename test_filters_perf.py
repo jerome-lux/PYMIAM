@@ -18,12 +18,12 @@ from pymiam.filters import (
     area_opening,
     fill_holes,
     fill_noisy_holes,
-    _infrec,
-    _suprec,
     openrec,
     closerec,
     anisotropic_diffusion,
 )
+# infrec / suprec now live in pymiam.ops
+from pymiam.ops import infrec, suprec
 import scipy.ndimage as nd
 
 
@@ -104,26 +104,26 @@ def run_tests():
     time_taken = timeit.timeit(test_fill_noisy_holes, number=10)
     print(f"  Temps: {time_taken:.4f} s")
     
-    # Test 7: _infrec
-    print("\nTest 7: _infrec")
+    # Test 7: infrec
+    print("\nTest 7: infrec")
     print("-" * 40)
     
     def test_infrec():
         marker = np.zeros_like(img)
         marker[64:192, 64:192, 64:192] = 1
-        return _infrec(img, marker)
+        return infrec(img, marker)
     
     time_taken = timeit.timeit(test_infrec, number=5)
     print(f"  Temps: {time_taken:.4f} s")
     
-    # Test 8: _suprec
-    print("\nTest 8: _suprec")
+    # Test 8: suprec
+    print("\nTest 8: suprec")
     print("-" * 40)
     
     def test_suprec():
         marker = np.zeros_like(img)
         marker[64:192, 64:192, 64:192] = 1
-        return _suprec(img, marker)
+        return suprec(img, marker)
     
     time_taken = timeit.timeit(test_suprec, number=5)
     print(f"  Temps: {time_taken:.4f} s")

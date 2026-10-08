@@ -21,11 +21,11 @@ from pymiam.filters import (
     area_opening, area_opening_cupy,
     fill_holes, fill_holes_cupy,
     fill_noisy_holes, fill_noisy_holes_cupy,
-    _infrec, _infrec_cupy,
-    _suprec, _suprec_cupy,
     openrec, openrec_cupy,
     closerec, closerec_cupy,
 )
+# infrec / suprec (CPU + GPU) now live in pymiam.ops
+from pymiam.ops import infrec, infrec_cupy, suprec, suprec_cupy
 
 
 def check(name, cpu_func, gpu_func, *args, tol=1e-6, max_diff=0, **kwargs):
@@ -144,15 +144,15 @@ def run_tests():
     print("-" * 50)
     results.append(check("fill_noisy_holes", fill_noisy_holes, fill_noisy_holes_cupy, binary))
     
-    # 6. _infrec
-    print("\n6. _infrec")
+    # 6. infrec
+    print("\n6. infrec")
     print("-" * 50)
-    results.append(check("_infrec", _infrec, _infrec_cupy, recon, marker))
+    results.append(check("infrec", infrec, infrec_cupy, recon, marker))
     
-    # 7. _suprec
-    print("\n7. _suprec")
+    # 7. suprec
+    print("\n7. suprec")
     print("-" * 50)
-    results.append(check("_suprec", _suprec, _suprec_cupy, recon, marker))
+    results.append(check("suprec", suprec, suprec_cupy, recon, marker))
     
     # 8. openrec
     print("\n8. openrec")

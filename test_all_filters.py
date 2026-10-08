@@ -12,9 +12,11 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from pymiam.filters import (
     normalize, sharpen, contrast, area_opening, 
-    fill_holes, fill_noisy_holes, _infrec, _suprec,
+    fill_holes, fill_noisy_holes,
     openrec, closerec
 )
+# infrec / suprec now live in pymiam.ops
+from pymiam.ops import infrec, suprec
 import scipy.ndimage as nd
 
 
@@ -90,24 +92,24 @@ def test_all_functions():
     except Exception as e:
         print(f"  ✗ Erreur: {e}")
     
-    # Test 7: _infrec
-    print("\n7. _infrec")
+    # Test 7: infrec
+    print("\n7. infrec")
     print("-" * 40)
     try:
         marker = np.zeros_like(img)
         marker[8:24, 8:24, 8:24] = 1
-        result = _infrec(img, marker)
+        result = infrec(img, marker)
         print(f"  ✓ Shape: {result.shape}, dtype: {result.dtype}")
     except Exception as e:
         print(f"  ✗ Erreur: {e}")
     
-    # Test 8: _suprec
-    print("\n8. _suprec")
+    # Test 8: suprec
+    print("\n8. suprec")
     print("-" * 40)
     try:
         marker = np.zeros_like(img)
         marker[8:24, 8:24, 8:24] = 1
-        result = _suprec(img, marker)
+        result = suprec(img, marker)
         print(f"  ✓ Shape: {result.shape}, dtype: {result.dtype}")
     except Exception as e:
         print(f"  ✗ Erreur: {e}")
