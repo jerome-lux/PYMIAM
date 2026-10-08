@@ -441,11 +441,15 @@ def infrec(input, marker, connectivity="chessboard"):
     """
     se = _make_se(input.ndim, connectivity)
     marker = np.array(marker, copy=True)
-    # Upper bound on the number of propagation steps: the L1 (taxicab)
-    # diameter of the image. This is a safe bound for both connectivities,
-    # since a value propagates at most one voxel per iteration and the
-    # chessboard neighborhood is never slower than the taxicab one.
-    max_iter = int(np.sum(input.shape)) + 1
+    # Iteration cap. For a well-posed reconstruction (marker <= input) the
+    # value propagates at most one voxel per iteration, so the L1 diameter
+    # of the image is enough. In general (marker not bounded by input) the
+    # min-max relaxation needs more sweeps to settle, so the cap is the
+    # number of cells minus one -- the Bellman-Ford bound for a relaxation
+    # over the n-cell adjacency graph (the map has no cycles on the finite
+    # lattice of states, so the cap is only a safety valve and the loop
+    # always stops at the true fixed point before reaching it).
+    max_iter = int(np.prod(input.shape)) - 1
     for _ in range(max_iter):
         temp = marker
         marker = dilation(marker, footprint=se, mode="reflect", cval=0.0)
@@ -477,11 +481,10 @@ def suprec(input, marker, connectivity="chessboard"):
     """
     se = _make_se(input.ndim, connectivity)
     marker = np.array(marker, copy=True)
-    # Upper bound on the number of propagation steps: the L1 (taxicab)
-    # diameter of the image. This is a safe bound for both connectivities,
-    # since a value propagates at most one voxel per iteration and the
-    # chessboard neighborhood is never slower than the taxicab one.
-    max_iter = int(np.sum(input.shape)) + 1
+    # Iteration cap: see the matching comment in :func:`infrec` --
+    # n - 1 (Bellman-Ford bound), a safety valve above the true
+    # convergence point of the relaxation.
+    max_iter = int(np.prod(input.shape)) - 1
     for _ in range(max_iter):
         temp = marker
         marker = erosion(marker, footprint=se, mode="reflect", cval=0.0)

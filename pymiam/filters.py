@@ -717,7 +717,7 @@ def fill_noisy_holes(im, size=1, d=3):
     se = nd.generate_binary_structure(3, d)
     
     # Dilation to close the holes connected to the background
-    dil = nd.morphology.binary_dilation(im, iterations=size, structure=se, border_value=0)
+    dil = nd.binary_dilation(im, iterations=size, structure=se, border_value=0)
     
     # Identification of the connected components connected to the borders
     invert = np.where(dil, 0, 1)
@@ -728,9 +728,12 @@ def fill_noisy_holes(im, size=1, d=3):
         volumes = nd.sum(invert, labels=label, index=range(1, nCC+1))
         i = np.where(label == np.argmax(volumes) + 1, 0, 1)
     else:
-        i = invert
-    
-    final = nd.morphology.binary_erosion(i, iterations=size, structure=se, border_value=1)
+        # The background is a single component: every enclosed hole was
+        # already closed by the dilation, so the kept region is the
+        # (dilated) foreground itself.
+        i = np.where(invert, 0, 1)
+
+    final = nd.binary_erosion(i, iterations=size, structure=se, border_value=1)
     
     return final.astype(np.uint8)
 
@@ -747,7 +750,9 @@ def fill_noisy_holes_cupy(im, size=1, d=3):
     se = cnd_gen_struct(3, d)
     
     # Dilation to close the holes connected to the background
-    dil = cnd_bd(im_cp, iterations=size, structure=se, border_value=0)
+    # (brute_force: cupyx only implements multi-iteration with it)
+    dil = cnd_bd(im_cp, iterations=size, structure=se, border_value=0,
+                 brute_force=True)
     
     # Identification of the connected components connected to the borders
     invert = cp.where(dil, 0, 1)
@@ -758,9 +763,12 @@ def fill_noisy_holes_cupy(im, size=1, d=3):
         volumes = cnd_sum(invert, labels=label, index=cp.arange(1, nCC+1))
         i = cp.where(label == cp.argmax(volumes) + 1, 0, 1)
     else:
-        i = invert
-    
-    final = cnd_be(i, iterations=size, structure=se, border_value=1)
+        # The background is a single component: every enclosed hole was
+        # already closed by the dilation, so the kept region is the
+        # (dilated) foreground itself.
+        i = cp.where(invert, 0, 1)
+    final = cnd_be(i, iterations=size, structure=se, border_value=1,
+                   brute_force=True)
     return cp.asnumpy(final.astype(cp.uint8))
 
 

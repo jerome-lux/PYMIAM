@@ -8,9 +8,7 @@ setup(
     author='Jerome Lux',
     description='Python Module for Image Analysis and Manipulation',
     author_email='jerome.lux@univ-lr.fr',
-    # TODOconvert_from27_to_3 is a real subpackage holding the modules being
-    # migrated from Python 2. Omitting it makes them uninstallable.
-    packages=['pymiam', 'pymiam.TODOconvert_from27_to_3'],
+    packages=['pymiam'],
     python_requires='>=3.9',
     install_requires=[
         'numpy',
