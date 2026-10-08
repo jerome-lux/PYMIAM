@@ -491,9 +491,10 @@ def normalize(array):
 def sharpen(im, alpha=1.0):
     """Sharpen image using unsharp masking (CPU version)
 
-    The Gaussian blur runs through the Numba kernel of ``pymiam.ops``
-    (bit-identical to ``scipy.ndimage.gaussian_filter``), and the
-    unsharp combination is a parallel Numba kernel.
+    The Gaussian blur runs through the single-precision Numba kernel of
+    ``pymiam.ops`` (matches ``scipy.ndimage.gaussian_filter`` to within a
+    few ULPs of the output dtype), and the unsharp combination is a
+    parallel Numba kernel.
 
     Parameters:
     -----------
