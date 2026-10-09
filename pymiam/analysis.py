@@ -1224,6 +1224,13 @@ def granulo_cupy(
     """Compute the granulometry by opening of a 3-D binary image
     on GPU.
 
+    The openings are applied sequentially: the result of the opening at
+    radius i-1 is the input of the opening at radius i. Each voxel is thus
+    attributed to the first (smallest) radius that removes it, and the
+    spectrum (deleted pixels per radius) is guaranteed non-negative and
+    monotone, since each step is an anti-extensive opening of the previous
+    result.
+
     Parameters:
     -----------
     image : np.ndarray
@@ -1311,6 +1318,11 @@ def granulo_cupy(
 
         print(f"{deleted:10.0f} pixels deleted, {npixtemp:10.0f} left")
         npix = npixtemp
+
+        # Sequential openings: the next opening is applied to the previous
+        # result, so already-deleted voxels stay attributed to this radius
+        # and the spectrum is guaranteed non-negative.
+        img_gpu = opened_gpu
 
     # Statistics (light scalars brought back to CPU)
     vol = np.array(vol)
