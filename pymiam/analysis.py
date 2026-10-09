@@ -869,16 +869,20 @@ def _maximal_balls_cupy(dt, cp):
     return coords, radii
 
 
-def _redundant_balls_cupy(coords, radii):
+def _redundant_balls_cupy(coords, radii, cp):
     """
     Remove the balls contained in a larger ball (Euclidean metric).
 
-    Vectorized version of the inclusion filter in
-    `_extract_maximal_balls_2d` / `_extract_maximal_balls_3d`: ball j is
-    redundant when some ball i has `r_i >= r_j` and `dist(i, j) + r_j <= r_i`.
+    Same inclusion filter as in `_extract_maximal_balls_2d` /
+    `_extract_maximal_balls_3d`: ball j is redundant when some ball i has
+    `r_i >= r_j` and `dist(i, j) + r_j <= r_i`, rewritten without sqrt as
+    `d2(i, j) <= (r_i - r_j) ** 2` (exact, both sides are integer squares).
     The final set is independent of the processing order (containment is
     transitive for balls of the same metric), so this matches the sequential
     CPU filter exactly.
+
+    Runs on the GPU when the n x n matrix is affordable (n <= 16384),
+    otherwise falls back to host numpy.
 
     Parameters
     ----------
@@ -886,6 +890,8 @@ def _redundant_balls_cupy(coords, radii):
         Ball centers, one array per dimension.
     radii : host float64 array
         Ball radii (integer values).
+    cp : module
+        The cupy module.
 
     Returns
     -------
@@ -895,15 +901,134 @@ def _redundant_balls_cupy(coords, radii):
     n = len(radii)
     if n == 0:
         return coords, radii
-    d2 = np.zeros((n, n), dtype=np.float64)
-    for c in coords:
-        d = c[:, None] - c[None, :]
-        d2 += d * d
-    dist = np.sqrt(d2)
-    np.fill_diagonal(dist, np.inf)
-    removed = ((radii[:, None] >= radii[None, :]) & (dist + radii[None, :] <= radii[:, None])).any(axis=0)
+
+    # GPU for moderate/large n (kernel launches amortize); numpy is cheaper
+    # for tiny n and for matrices too large to fit comfortably.
+    if 1024 <= n <= 16384:
+        r = cp.array(radii, dtype=cp.float64)
+        d2 = cp.zeros((n, n), dtype=cp.float64)
+        for c in coords:
+            cc = cp.array(c, dtype=cp.float64)
+            d = cc[:, None] - cc[None, :]
+            d2 += d * d
+        ri = r[:, None]
+        rj = r[None, :]
+        dr = ri - rj
+        cond = (ri >= rj) & (d2 <= dr * dr)
+        idx = cp.arange(n)
+        cond[idx, idx] = False
+        removed = cond.any(axis=0).get()
+    else:
+        d2 = np.zeros((n, n), dtype=np.float64)
+        for c in coords:
+            d = c[:, None] - c[None, :]
+            d2 += d * d
+        ri = radii[:, None]
+        rj = radii[None, :]
+        cond = (ri >= rj) & (d2 <= (ri - rj) * (ri - rj))
+        np.fill_diagonal(cond, False)
+        removed = cond.any(axis=0)
+
     keep = ~removed
     return tuple(c[keep] for c in coords), radii[keep]
+
+
+_SURVIVAL_KERNEL_SRC = r"""
+extern "C" __global__
+void granulometry_survival_kernel(int* w,
+                                  const int* cz, const int* cy, const int* cx,
+                                  const int* z0, const int* y0, const int* x0,
+                                  const int* bz, const int* by, const int* bx,
+                                  const int* rr,
+                                  const long long* prefix,
+                                  int n_balls, int n1, int n2) {
+    long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    // Binary search: largest k with prefix[k] <= tid (prefix is sorted).
+    int lo = 0, hi = n_balls - 1, k = n_balls - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) >> 1;
+        if (prefix[mid] <= tid) { k = mid; lo = mid + 1; }
+        else { hi = mid - 1; }
+    }
+    long long local = tid - prefix[k];
+    long long box = (long long)bz[k] * by[k] * bx[k];
+    if (local >= box) return;
+    int r = rr[k];
+    int lz = (int)(local / ((long long)by[k] * bx[k]));
+    int ly = (int)((local / bx[k]) % by[k]);
+    int lx = (int)(local % bx[k]);
+    int z = z0[k] + lz;
+    int y = y0[k] + ly;
+    int x = x0[k] + lx;
+    int dz = z - cz[k];
+    int dy = y - cy[k];
+    int dx = x - cx[k];
+    if (dz * dz + dy * dy + dx * dx <= r * r) {
+        long long idx = (long long)z * n1 * n2 + (long long)y * n2 + x;
+        atomicMax(w + idx, r);
+    }
+}
+"""
+
+_SURVIVAL_KERNEL = None
+
+
+def _get_survival_kernel(cp):
+    global _SURVIVAL_KERNEL
+    if _SURVIVAL_KERNEL is None:
+        _SURVIVAL_KERNEL = cp.RawKernel(
+            _SURVIVAL_KERNEL_SRC,
+            "granulometry_survival_kernel",
+        )
+    return _SURVIVAL_KERNEL
+
+
+def _survival_kernel_cupy(shape, balls, cp):
+    """Run the fused survival-radius kernel.
+
+    `balls` is a list of per-ball dicts with keys z0, y0, x0, bz, by, bx,
+    cz, cy, cx, r (all ints, unused dimensions set so that the box extent
+    is 1, e.g. 2D images use z0=0, bz=1, cz=0). Returns the int32 `w` array.
+    """
+    n_balls = len(balls)
+    ndim = len(shape)
+    n1 = shape[1] if ndim > 1 else 1
+    n2 = shape[2] if ndim > 2 else 1
+
+    def col(key):
+        return cp.array(np.array([b[key] for b in balls], dtype=np.int32))
+
+    sizes = np.array([b["bz"] * b["by"] * b["bx"] for b in balls], dtype=np.int64)
+    prefix = np.empty(n_balls, dtype=np.int64)
+    prefix[0] = 0
+    prefix[1:] = np.cumsum(sizes)[:-1]
+
+    w = cp.full(shape, -1, dtype=cp.int32)
+    total = int(sizes.sum())
+    block = 256
+    grid = (int((total + block - 1) // block), 1)
+    _get_survival_kernel(cp)(
+        grid,
+        (block,),
+        (
+            w,
+            col("cz"),
+            col("cy"),
+            col("cx"),
+            col("z0"),
+            col("y0"),
+            col("x0"),
+            col("bz"),
+            col("by"),
+            col("bx"),
+            col("r"),
+            cp.array(prefix),
+            n_balls,
+            n1,
+            n2,
+        ),
+    )
+    return w
 
 
 def _survival_volumes_cupy(shape, coords, radii, radii_to_eval, cp):
@@ -921,6 +1046,13 @@ def _survival_volumes_cupy(shape, coords, radii, radii_to_eval, cp):
     Since the survival radius only takes the value -1 (not covered) or one
     of the (integer) ball radii, the volume at any `rho` is derived from a
     histogram of the distinct radii, with one GPU pass per distinct radius.
+
+    The main work is a single fused kernel: one thread per voxel of each
+    ball's bounding box (work proportional to the balls' volume, not the
+    grid volume), so it stays fast both for few large balls and for many
+    small ones. `w` is an int32 array (radii are integers) updated with
+    `atomicMax`, which is exact. A vectorized per-ball fallback is used
+    when the total bounding-box work exceeds 2**31 - 1 threads.
 
     Parameters
     ----------
@@ -941,21 +1073,49 @@ def _survival_volumes_cupy(shape, coords, radii, radii_to_eval, cp):
         Cumulative volume (pixel/voxel count) remaining for each radius.
     """
     ndim = len(shape)
-    w = cp.full(shape, -1.0, dtype=cp.float64)
-    axes = []
-    for k, n in enumerate(shape):
-        shp = [1] * ndim
-        shp[k] = n
-        axes.append(cp.arange(n, dtype=cp.float64).reshape(shp))
+    n_balls = len(radii)
 
-    for k in range(len(radii)):
-        r = radii[k]
-        d = axes[0] - coords[0][k]
-        d2 = d * d
-        for a, c in zip(axes[1:], coords[1:]):
-            d = a - c[k]
-            d2 = d2 + d * d
-        w = cp.maximum(w, cp.where(d2 <= r * r, r, -1.0))
+    # Per-ball bounding boxes (clamped to the grid), host side. Dimensions
+    # that do not exist (2D images) get extent 1 at coordinate 0.
+    balls = []
+    total = 0
+    for k in range(n_balls):
+        b = {"bz": 1, "by": 1, "bx": 1, "z0": 0, "y0": 0, "x0": 0,
+             "cz": 0, "cy": 0, "cx": 0, "r": int(radii[k])}
+        for d, n in enumerate(shape):
+            c = int(coords[d][k])
+            r = b["r"]
+            lo, hi = max(0, c - r), min(n, c + r + 1)
+            if d == 0:
+                b["z0"], b["bz"], b["cz"] = lo, hi - lo, c
+            elif d == 1:
+                b["y0"], b["by"], b["cy"] = lo, hi - lo, c
+            else:
+                b["x0"], b["bx"], b["cx"] = lo, hi - lo, c
+        size = b["bz"] * b["by"] * b["bx"]
+        balls.append(b)
+        total += size
+
+    if n_balls == 0:
+        w = cp.full(shape, -1, dtype=cp.int32)
+    elif total <= 2**31 - 1:
+        w = _survival_kernel_cupy(shape, balls, cp)
+    else:
+        # Fallback: one vectorized pass per ball over the full grid.
+        w = cp.full(shape, -1.0, dtype=cp.float64)
+        axes = []
+        for k, n in enumerate(shape):
+            shp = [1] * ndim
+            shp[k] = n
+            axes.append(cp.arange(n, dtype=cp.float64).reshape(shp))
+        for k in range(n_balls):
+            r = radii[k]
+            d = axes[0] - coords[0][k]
+            d2 = d * d
+            for a, c in zip(axes[1:], coords[1:]):
+                d = a - c[k]
+                d2 = d2 + d * d
+            w = cp.maximum(w, cp.where(d2 <= r * r, r, -1.0))
 
     # Histogram over the distinct ball radii (w only takes these values, or -1).
     uniq = np.unique(radii)
@@ -1049,7 +1209,7 @@ def granulometry_cupy(
     dt = distance_transform_edt(cp.asarray(binary_image))
 
     coords, ball_radii = _maximal_balls_cupy(dt, cp)
-    coords, ball_radii = _redundant_balls_cupy(coords, ball_radii)
+    coords, ball_radii = _redundant_balls_cupy(coords, ball_radii, cp)
     result = _survival_volumes_cupy(binary_image.shape, coords, ball_radii, np.asarray(radii), cp)
 
     if output_filename is not None:
