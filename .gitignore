@@ -175,6 +175,10 @@ venv.bak/
 .dmypy.json
 dmypy.json
 
+# Generated benchmark outputs
+tests/benchmark_granulometry_result.json
+GRANULO-*.csv
+
 # Pyre type checker
 .pyre/
 

@@ -19,12 +19,14 @@
 #       Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston,
 #       MA 02110-1301, USA.
 
+from typing import Optional
 import numpy as np
 import scipy.ndimage as nd
 import skimage.morphology as skmorph
 from skimage.util import apply_parallel
 from . import io
 import os
+from numba import njit, prange
 
 # cupy is an optional dependency (`pip install pymiam[gpu]`). The
 # import happens in `_import_cupy()`, called by `granulo_cupy`,
@@ -49,6 +51,776 @@ def _import_cupy():
             "`pip install pymiam[gpu]` (cupy is absent: %s)." % exc
         ) from exc
     return cp, binary_erosion, binary_dilation
+
+
+# ==============================================================================
+# 1D EUCLIDEAN PARABOLA ENVELOPE (Felzenszwalb & Huttenlocher)
+# ==============================================================================
+
+
+@njit(fastmath=True)
+def _dt_1d_euclidean(f: np.ndarray, d: np.ndarray, v: np.ndarray, z: np.ndarray) -> None:
+    n = len(f)
+    k = 0
+    v[0] = 0
+    z[0] = -1e30
+    z[1] = 1e30
+
+    for q in range(1, n):
+        s = ((f[q] + q * q) - (f[v[k]] + v[k] * v[k])) / (2.0 * q - 2.0 * v[k])
+        while s <= z[k]:
+            k -= 1
+            s = ((f[q] + q * q) - (f[v[k]] + v[k] * v[k])) / (2.0 * q - 2.0 * v[k])
+        k += 1
+        v[k] = q
+        z[k] = s
+        z[k + 1] = 1e30
+
+    k = 0
+    for q in range(n):
+        while z[k + 1] < q:
+            k += 1
+        dx = q - v[k]
+        d[q] = dx * dx + f[v[k]]
+
+
+# ==============================================================================
+# EUCLIDEAN DISTANCE TRANSFORM (2D & 3D)
+# ==============================================================================
+
+
+@njit(parallel=True, fastmath=True)
+def _edt_2d(binary_img: np.ndarray) -> np.ndarray:
+    ny, nx = binary_img.shape
+    inf = 1e12
+
+    dt_sq = np.empty((ny, nx), dtype=np.float64)
+    for y in range(ny):
+        for x in range(nx):
+            dt_sq[y, x] = 0.0 if not binary_img[y, x] else inf
+
+    # Pass 1: X axis
+    for y in prange(ny):
+        v = np.empty(nx, dtype=np.int32)
+        z = np.empty(nx + 1, dtype=np.float64)
+        out = np.empty(nx, dtype=np.float64)
+        _dt_1d_euclidean(dt_sq[y, :], out, v, z)
+        dt_sq[y, :] = out
+
+    # Pass 2: Y axis
+    for x in prange(nx):
+        v = np.empty(ny, dtype=np.int32)
+        z = np.empty(ny + 1, dtype=np.float64)
+        out = np.empty(ny, dtype=np.float64)
+        _dt_1d_euclidean(dt_sq[:, x], out, v, z)
+        dt_sq[:, x] = out
+
+    return np.sqrt(dt_sq).astype(np.float32)
+
+
+@njit(parallel=True, fastmath=True)
+def _edt_3d(binary_vol: np.ndarray) -> np.ndarray:
+    nz, ny, nx = binary_vol.shape
+    inf = 1e12
+
+    dt_sq = np.empty((nz, ny, nx), dtype=np.float64)
+    for z in range(nz):
+        for y in range(ny):
+            for x in range(nx):
+                dt_sq[z, y, x] = 0.0 if not binary_vol[z, y, x] else inf
+
+    # Pass 1: X axis
+    for z in prange(nz):
+        v = np.empty(nx, dtype=np.int32)
+        z_bounds = np.empty(nx + 1, dtype=np.float64)
+        out = np.empty(nx, dtype=np.float64)
+        for y in range(ny):
+            _dt_1d_euclidean(dt_sq[z, y, :], out, v, z_bounds)
+            dt_sq[z, y, :] = out
+
+    # Pass 2: Y axis
+    for z in prange(nz):
+        v = np.empty(ny, dtype=np.int32)
+        z_bounds = np.empty(ny + 1, dtype=np.float64)
+        out = np.empty(ny, dtype=np.float64)
+        for x in range(nx):
+            _dt_1d_euclidean(dt_sq[z, :, x], out, v, z_bounds)
+            dt_sq[z, :, x] = out
+
+    # Pass 3: Z axis
+    for y in prange(ny):
+        v = np.empty(nz, dtype=np.int32)
+        z_bounds = np.empty(nz + 1, dtype=np.float64)
+        out = np.empty(nz, dtype=np.float64)
+        for x in range(nx):
+            _dt_1d_euclidean(dt_sq[:, y, x], out, v, z_bounds)
+            dt_sq[:, y, x] = out
+
+    return np.sqrt(dt_sq).astype(np.float32)
+
+
+# ==============================================================================
+# TAXICAB (L1) AND CHESSBOARD (L_INF) DISTANCE TRANSFORMS (CORRECTED 3D)
+# ==============================================================================
+
+
+@njit(fastmath=True)
+def _dt_taxicab_chessboard_2d(binary_img: np.ndarray, metric: str) -> np.ndarray:
+    ny, nx = binary_img.shape
+    dt = np.full((ny, nx), 1e9, dtype=np.float32)
+    use_taxicab = metric == "taxicab"
+
+    for y in range(ny):
+        for x in range(nx):
+            if not binary_img[y, x]:
+                dt[y, x] = 0.0
+
+    # Forward pass
+    for y in range(ny):
+        for x in range(nx):
+            if dt[y, x] == 0.0:
+                continue
+            val = dt[y, x]
+            if y > 0:
+                val = min(val, dt[y - 1, x] + 1.0)
+            if x > 0:
+                val = min(val, dt[y, x - 1] + 1.0)
+            if y > 0 and x > 0:
+                cost = 2.0 if use_taxicab else 1.0
+                val = min(val, dt[y - 1, x - 1] + cost)
+            if y > 0 and x < nx - 1:
+                cost = 2.0 if use_taxicab else 1.0
+                val = min(val, dt[y - 1, x + 1] + cost)
+            dt[y, x] = val
+
+    # Backward pass
+    for y in range(ny - 1, -1, -1):
+        for x in range(nx - 1, -1, -1):
+            if dt[y, x] == 0.0:
+                continue
+            val = dt[y, x]
+            if y < ny - 1:
+                val = min(val, dt[y + 1, x] + 1.0)
+            if x < nx - 1:
+                val = min(val, dt[y, x + 1] + 1.0)
+            if y < ny - 1 and x < nx - 1:
+                cost = 2.0 if use_taxicab else 1.0
+                val = min(val, dt[y + 1, x + 1] + cost)
+            if y < ny - 1 and x > 0:
+                cost = 2.0 if use_taxicab else 1.0
+                val = min(val, dt[y + 1, x - 1] + cost)
+            dt[y, x] = val
+
+    return dt
+
+
+@njit(fastmath=True)
+def _dt_taxicab_chessboard_3d(binary_vol: np.ndarray, metric: str) -> np.ndarray:
+    nz, ny, nx = binary_vol.shape
+    dt = np.full((nz, ny, nx), 1e9, dtype=np.float32)
+    use_taxicab = metric == "taxicab"
+
+    for z in range(nz):
+        for y in range(ny):
+            for x in range(nx):
+                if not binary_vol[z, y, x]:
+                    dt[z, y, x] = 0.0
+
+    # Full 13-neighbor causal mask for 3D forward pass
+    for z in range(nz):
+        for y in range(ny):
+            for x in range(nx):
+                if dt[z, y, x] == 0.0:
+                    continue
+                val = dt[z, y, x]
+
+                # Plane z - 1 (9 neighbors)
+                if z > 0:
+                    for dy in range(-1, 2):
+                        ny_idx = y + dy
+                        if 0 <= ny_idx < ny:
+                            for dx in range(-1, 2):
+                                nx_idx = x + dx
+                                if 0 <= nx_idx < nx:
+                                    dist_step = abs(dy) + abs(dx) + 1 if use_taxicab else 1.0
+                                    val = min(val, dt[z - 1, ny_idx, nx_idx] + dist_step)
+
+                # Plane z, line y - 1 (3 neighbors)
+                if y > 0:
+                    for dx in range(-1, 2):
+                        nx_idx = x + dx
+                        if 0 <= nx_idx < nx:
+                            dist_step = 1 + abs(dx) if use_taxicab else 1.0
+                            val = min(val, dt[z, y - 1, nx_idx] + dist_step)
+
+                # Plane z, line y, voxel x - 1 (1 neighbor)
+                if x > 0:
+                    val = min(val, dt[z, y, x - 1] + 1.0)
+
+                dt[z, y, x] = val
+
+    # Full 13-neighbor anti-causal mask for 3D backward pass
+    for z in range(nz - 1, -1, -1):
+        for y in range(ny - 1, -1, -1):
+            for x in range(nx - 1, -1, -1):
+                if dt[z, y, x] == 0.0:
+                    continue
+                val = dt[z, y, x]
+
+                # Plane z + 1 (9 neighbors)
+                if z < nz - 1:
+                    for dy in range(-1, 2):
+                        ny_idx = y + dy
+                        if 0 <= ny_idx < ny:
+                            for dx in range(-1, 2):
+                                nx_idx = x + dx
+                                if 0 <= nx_idx < nx:
+                                    dist_step = abs(dy) + abs(dx) + 1 if use_taxicab else 1.0
+                                    val = min(val, dt[z + 1, ny_idx, nx_idx] + dist_step)
+
+                # Plane z, line y + 1 (3 neighbors)
+                if y < ny - 1:
+                    for dx in range(-1, 2):
+                        nx_idx = x + dx
+                        if 0 <= nx_idx < nx:
+                            dist_step = 1 + abs(dx) if use_taxicab else 1.0
+                            val = min(val, dt[z, y + 1, nx_idx] + dist_step)
+
+                # Plane z, line y, voxel x + 1 (1 neighbor)
+                if x < nx - 1:
+                    val = min(val, dt[z, y, x + 1] + 1.0)
+
+                dt[z, y, x] = val
+
+    return dt
+
+
+# ==============================================================================
+# MAIN PUBLIC API
+# ==============================================================================
+
+
+def distance_transform_numba(binary_image: np.ndarray, metric: str = "euclidean") -> np.ndarray:
+    metric_clean = metric.lower().strip()
+    valid_metrics = {"euclidean", "taxicab", "manhattan", "chessboard", "chebyshev"}
+
+    if metric_clean not in valid_metrics:
+        raise ValueError(f"Unknown metric '{metric}'. Valid options: {valid_metrics}")
+
+    if metric_clean == "manhattan":
+        metric_clean = "taxicab"
+    elif metric_clean == "chebyshev":
+        metric_clean = "chessboard"
+
+    if binary_image.ndim == 2:
+        if metric_clean == "euclidean":
+            return _edt_2d(binary_image.astype(np.bool_))
+        else:
+            return _dt_taxicab_chessboard_2d(binary_image.astype(np.bool_), metric_clean)
+
+    elif binary_image.ndim == 3:
+        if metric_clean == "euclidean":
+            return _edt_3d(binary_image.astype(np.bool_))
+        else:
+            return _dt_taxicab_chessboard_3d(binary_image.astype(np.bool_), metric_clean)
+
+    else:
+        raise ValueError(f"Unsupported image dimension: {binary_image.ndim}D.")
+
+
+# ==============================================================================
+# 2D IMPLEMENTATION
+# ==============================================================================
+
+
+@njit(fastmath=True)
+def _extract_maximal_balls_2d(dt: np.ndarray, metric: str) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Extract non-redundant maximal balls from a 2D distance transform map.
+
+    Parameters
+    ----------
+    dt : np.ndarray
+        2D floating-point distance transform map.
+    metric : str
+        'euclidean', 'taxicab' or 'chessboard'. Must match the metric used to
+        compute the distance transform, so that the "ball" geometry (and the
+        redundancy test) is consistent.
+
+    Returns
+    -------
+    tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+        Arrays of (y_coords, x_coords, radii, squared_radii).
+    """
+    ny, nx = dt.shape
+
+    # 1. Local maxima detection (3x3 neighborhood)
+    max_candidates = np.zeros((ny, nx), dtype=np.bool_)
+    count = 0
+    for y in range(1, ny - 1):
+        for x in range(1, nx - 1):
+            r = dt[y, x]
+            # morphological radius of the ball = ceil(dt) - 1 (the largest
+            # integer strictly below the distance to the complement); valid for
+            # euclidean, taxicab and chessboard. Keep only balls of radius >= 1.
+            if r <= 1.0:
+                continue
+            is_max = True
+            for dy in range(-1, 2):
+                for dx in range(-1, 2):
+                    if dy == 0 and dx == 0:
+                        continue
+                    if dt[y + dy, x + dx] > r:
+                        is_max = False
+                        break
+                if not is_max:
+                    break
+            if is_max:
+                max_candidates[y, x] = True
+                count += 1
+
+    # 2. Extract coordinates
+    y_cand = np.empty(count, dtype=np.int32)
+    x_cand = np.empty(count, dtype=np.int32)
+    r_cand = np.empty(count, dtype=np.float32)
+
+    idx = 0
+    for y in range(ny):
+        for x in range(nx):
+            if max_candidates[y, x]:
+                y_cand[idx] = y
+                x_cand[idx] = x
+                r_cand[idx] = np.ceil(dt[y, x]) - 1.0
+                idx += 1
+
+    # Sort descending by radius
+    sort_idx = np.argsort(-r_cand)
+    y_cand = y_cand[sort_idx]
+    x_cand = x_cand[sort_idx]
+    r_cand = r_cand[sort_idx]
+
+    # 3. Filter included balls
+    use_taxi = metric == "taxicab"
+    use_chess = metric == "chessboard"
+    valid = np.ones(count, dtype=np.bool_)
+    for i in range(count):
+        if not valid[i]:
+            continue
+        y1, x1, r1 = y_cand[i], x_cand[i], r_cand[i]
+        for j in range(i + 1, count):
+            if not valid[j]:
+                continue
+            y2, x2, r2 = y_cand[j], x_cand[j], r_cand[j]
+            dy = abs(y1 - y2)
+            dx = abs(x1 - x2)
+            if use_chess:
+                dist = max(dy, dx)
+            elif use_taxi:
+                dist = dy + dx
+            else:
+                dist = np.sqrt(dy * dy + dx * dx)
+            if dist + r2 <= r1:
+                valid[j] = False
+
+    y_final = y_cand[valid]
+    x_final = x_cand[valid]
+    r_final = r_cand[valid]
+    r_sq_final = r_final**2
+
+    return y_final, x_final, r_final, r_sq_final
+
+
+@njit(parallel=True, fastmath=True)
+def _fast_granulometry_2d(
+    shape: tuple[int, int],
+    y_centers: np.ndarray,
+    x_centers: np.ndarray,
+    r_sq_centers: np.ndarray,
+    r_centers: np.ndarray,
+    radii_to_eval: np.ndarray,
+    metric: str,
+) -> np.ndarray:
+    """
+    Compute cumulative pixel volume passing for each radius in 2D.
+
+    Parameters
+    ----------
+    shape : tuple[int, int]
+        Dimensions (ny, nx) of the image.
+    y_centers : np.ndarray
+        Y coordinates of maximal balls.
+    x_centers : np.ndarray
+        X coordinates of maximal balls.
+    r_sq_centers : np.ndarray
+        Squared radii of maximal balls.
+    r_centers : np.ndarray
+        Radii of maximal balls.
+    radii_to_eval : np.ndarray
+        Opening radii to evaluate.
+    metric : str
+        'euclidean', 'taxicab' or 'chessboard'. Determines the "inside the
+        ball" test; must match the metric of the distance transform.
+
+    Returns
+    -------
+    np.ndarray
+        Cumulative volume remaining for each radius.
+    """
+    ny, nx = shape
+    n_radii = len(radii_to_eval)
+    volumes = np.zeros(n_radii, dtype=np.int64)
+    n_balls = len(y_centers)
+    use_taxi = metric == "taxicab"
+    use_chess = metric == "chessboard"
+
+    for k in prange(n_radii):
+        r_thresh = radii_to_eval[k]
+        grid = np.zeros((ny, nx), dtype=np.bool_)
+
+        for i in range(n_balls):
+            if r_centers[i] < r_thresh:
+                continue
+
+            yc, xc = y_centers[i], x_centers[i]
+            r, r_sq = r_centers[i], r_sq_centers[i]
+
+            y_min = max(0, int(yc - r))
+            y_max = min(ny, int(yc + r + 1))
+            x_min = max(0, int(xc - r))
+            x_max = min(nx, int(xc + r + 1))
+
+            for y in range(y_min, y_max):
+                dy = abs(y - yc)
+                dy_sq = dy * dy
+                for x in range(x_min, x_max):
+                    dx = abs(x - xc)
+                    if use_chess:
+                        inside = max(dy, dx) <= r
+                    elif use_taxi:
+                        inside = dy + dx <= r
+                    else:
+                        inside = (dy_sq + dx * dx) <= r_sq
+                    if inside:
+                        grid[y, x] = True
+
+        volumes[k] = np.sum(grid)
+
+    return volumes
+
+
+# ==============================================================================
+# 3D IMPLEMENTATION
+# ==============================================================================
+
+
+@njit(fastmath=True)
+def _extract_maximal_balls_3d(
+    dt: np.ndarray, metric: str
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Extract non-redundant maximal spheres from a 3D distance transform map.
+
+    Parameters
+    ----------
+    dt : np.ndarray
+        3D floating-point distance transform map.
+    metric : str
+        'euclidean', 'taxicab' or 'chessboard'. Must match the metric used to
+        compute the distance transform, so that the "ball" geometry (and the
+        redundancy test) is consistent.
+
+    Returns
+    -------
+    tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+        Arrays of (z_coords, y_coords, x_coords, radii, squared_radii).
+    """
+    nz, ny, nx = dt.shape
+
+    # 1. Local maxima detection (3x3x3 neighborhood)
+    max_candidates = np.zeros((nz, ny, nx), dtype=np.bool_)
+    count = 0
+    for z in range(1, nz - 1):
+        for y in range(1, ny - 1):
+            for x in range(1, nx - 1):
+                r = dt[z, y, x]
+                # morphological radius of the ball = ceil(dt) - 1 (largest integer
+                # strictly below the distance to the complement); keep radius >= 1
+                if r <= 1.0:
+                    continue
+                is_max = True
+                for dz in range(-1, 2):
+                    for dy in range(-1, 2):
+                        for dx in range(-1, 2):
+                            if dz == 0 and dy == 0 and dx == 0:
+                                continue
+                            if dt[z + dz, y + dy, x + dx] > r:
+                                is_max = False
+                                break
+                        if not is_max:
+                            break
+                    if not is_max:
+                        break
+                if is_max:
+                    max_candidates[z, y, x] = True
+                    count += 1
+
+    # 2. Extract coordinates
+    z_cand = np.empty(count, dtype=np.int32)
+    y_cand = np.empty(count, dtype=np.int32)
+    x_cand = np.empty(count, dtype=np.int32)
+    r_cand = np.empty(count, dtype=np.float32)
+
+    idx = 0
+    for z in range(nz):
+        for y in range(ny):
+            for x in range(nx):
+                if max_candidates[z, y, x]:
+                    z_cand[idx] = z
+                    y_cand[idx] = y
+                    x_cand[idx] = x
+                    r_cand[idx] = np.ceil(dt[z, y, x]) - 1.0
+                    idx += 1
+
+    # Sort descending by radius
+    sort_idx = np.argsort(-r_cand)
+    z_cand = z_cand[sort_idx]
+    y_cand = y_cand[sort_idx]
+    x_cand = x_cand[sort_idx]
+    r_cand = r_cand[sort_idx]
+
+    # 3. Filter included spheres
+    use_taxi = metric == "taxicab"
+    use_chess = metric == "chessboard"
+    valid = np.ones(count, dtype=np.bool_)
+    for i in range(count):
+        if not valid[i]:
+            continue
+        z1, y1, x1, r1 = z_cand[i], y_cand[i], x_cand[i], r_cand[i]
+        for j in range(i + 1, count):
+            if not valid[j]:
+                continue
+            z2, y2, x2, r2 = z_cand[j], y_cand[j], x_cand[j], r_cand[j]
+            dz = abs(z1 - z2)
+            dy = abs(y1 - y2)
+            dx = abs(x1 - x2)
+            if use_chess:
+                dist = max(dz, max(dy, dx))
+            elif use_taxi:
+                dist = dz + dy + dx
+            else:
+                dist = np.sqrt(dz * dz + dy * dy + dx * dx)
+            if dist + r2 <= r1:
+                valid[j] = False
+
+    z_final = z_cand[valid]
+    y_final = y_cand[valid]
+    x_final = x_cand[valid]
+    r_final = r_cand[valid]
+    r_sq_final = r_final**2
+
+    return z_final, y_final, x_final, r_final, r_sq_final
+
+
+@njit(parallel=True, fastmath=True)
+def _fast_granulometry_3d(
+    shape: tuple[int, int, int],
+    z_centers: np.ndarray,
+    y_centers: np.ndarray,
+    x_centers: np.ndarray,
+    r_sq_centers: np.ndarray,
+    r_centers: np.ndarray,
+    radii_to_eval: np.ndarray,
+    metric: str,
+) -> np.ndarray:
+    """
+    Compute cumulative voxel volume passing for each radius in 3D.
+
+    Parameters
+    ----------
+    shape : tuple[int, int, int]
+        Dimensions (nz, ny, nx) of the volume.
+    z_centers : np.ndarray
+        Z coordinates of maximal spheres.
+    y_centers : np.ndarray
+        Y coordinates of maximal spheres.
+    x_centers : np.ndarray
+        X coordinates of maximal spheres.
+    r_sq_centers : np.ndarray
+        Squared radii of maximal spheres.
+    r_centers : np.ndarray
+        Radii of maximal spheres.
+    radii_to_eval : np.ndarray
+        Opening radii to evaluate.
+    metric : str
+        'euclidean', 'taxicab' or 'chessboard'. Determines the "inside the
+        ball" test; must match the metric of the distance transform.
+
+    Returns
+    -------
+    np.ndarray
+        Cumulative volume remaining for each radius.
+    """
+    nz, ny, nx = shape
+    n_radii = len(radii_to_eval)
+    volumes = np.zeros(n_radii, dtype=np.int64)
+    n_balls = len(z_centers)
+    use_taxi = metric == "taxicab"
+    use_chess = metric == "chessboard"
+
+    for k in prange(n_radii):
+        r_thresh = radii_to_eval[k]
+        grid = np.zeros((nz, ny, nx), dtype=np.bool_)
+
+        for i in range(n_balls):
+            if r_centers[i] < r_thresh:
+                continue
+
+            zc, yc, xc = z_centers[i], y_centers[i], x_centers[i]
+            r, r_sq = r_centers[i], r_sq_centers[i]
+
+            z_min = max(0, int(zc - r))
+            z_max = min(nz, int(zc + r + 1))
+            y_min = max(0, int(yc - r))
+            y_max = min(ny, int(yc + r + 1))
+            x_min = max(0, int(xc - r))
+            x_max = min(nx, int(xc + r + 1))
+
+            for z in range(z_min, z_max):
+                dz = abs(z - zc)
+                dz_sq = dz * dz
+                for y in range(y_min, y_max):
+                    dy = abs(y - yc)
+                    dy_dz_sq = dz_sq + dy * dy
+                    for x in range(x_min, x_max):
+                        dx = abs(x - xc)
+                        if use_chess:
+                            inside = max(dz, max(dy, dx)) <= r
+                        elif use_taxi:
+                            inside = dz + dy + dx <= r
+                        else:
+                            inside = (dy_dz_sq + dx * dx) <= r_sq
+                        if inside:
+                            grid[z, y, x] = True
+
+        volumes[k] = np.sum(grid)
+
+    return volumes
+
+
+# ==============================================================================
+# MAIN PUBLIC API
+# ==============================================================================
+
+
+def _write_granulometry_csv(
+    binary_image: np.ndarray, radii: np.ndarray, remaining: np.ndarray, metric: str, image_name: str
+) -> str:
+    """
+    Write the granulometry results to a CSV file.
+
+    Columns: iteration, rayon, deleted voxels/pixels, probability,
+    cumulative probability. Probability is the deleted amount at each
+    step divided by the total deleted amount (so the cumulative
+    probability reaches 1), following the same convention as
+    `granulo_cupy`.
+
+    The file is written in the current working directory as
+    `GRANULO-<metric>-<image_name>.csv` (extension stripped from
+    `image_name` if present).
+
+    Returns
+    -------
+    str
+        Path of the written CSV file.
+    """
+    import csv
+
+    stem = os.path.splitext(os.path.basename(str(image_name)))[0]
+    output = os.path.join(os.getcwd(), f"GRANULO-{metric}-{stem}.csv")
+
+    initial = float(np.asarray(binary_image).sum())
+    remaining = np.asarray(remaining, dtype=np.float64)
+    deleted = np.empty_like(remaining)
+    deleted[0] = initial - remaining[0]
+    deleted[1:] = remaining[:-1] - remaining[1:]
+
+    total_deleted = deleted.sum()
+    if total_deleted > 0:
+        probability = deleted / total_deleted
+    else:
+        probability = np.zeros_like(deleted)
+    cumulative = np.cumsum(probability)
+
+    with open(output, "w", newline="") as f:
+        writer = csv.writer(f, dialect="excel")
+        writer.writerow(["iteration", "rayon", "deleted voxels/pixels", "probability", "cumulative probability"])
+        for i in range(len(radii)):
+            writer.writerow([i + 1, radii[i], int(deleted[i]), probability[i], cumulative[i]])
+
+    return output
+
+
+def granulometry(
+    binary_image: np.ndarray, radii: np.ndarray, metric="euclidean", output_filename: Optional[str] = None
+) -> np.ndarray:
+    """
+    Main wrapper to compute opening-based granulometry via a distance transform.
+    Automatically supports 2D and 3D binary arrays.
+
+    Parameters
+    ----------
+    binary_image : np.ndarray
+        2D or 3D binary image (True/1 for phase of interest, False/0 for background).
+    radii : np.ndarray
+        1D array of opening radii to evaluate.
+    metric : str, optional
+        'euclidean' (default), 'taxicab' (L1 / octahedron SE) or 'chessboard'
+        (Linf / cube SE). The distance transform, the maximal-ball redundancy
+        test and the volume-counting test all use this metric, so the result is
+        consistent with a granulometry by opening with the matching
+        structuring element.
+    image_name : str, optional
+        Name of the input image (e.g. 'sample.tif'). When given, the results
+        are written to a CSV file `GRANULO-<metric>-<name>.csv` in the
+        current working directory, with columns: iteration, rayon, deleted
+        voxels/pixels, probability, cumulative probability.
+
+    Returns
+    -------
+    np.ndarray
+        Cumulative volume (pixel/voxel count) remaining for each radius.
+
+    Raises
+    ------
+    ValueError
+        If binary_image dimension is not 2 or 3.
+    """
+    metric_clean = metric.lower().strip()
+    if metric_clean == "manhattan":
+        metric_clean = "taxicab"
+    elif metric_clean == "chebyshev":
+        metric_clean = "chessboard"
+    if metric_clean not in ("euclidean", "taxicab", "chessboard"):
+        raise ValueError(f"Unknown metric '{metric}'. Valid: euclidean, taxicab, chessboard.")
+
+    radii_f32 = radii.astype(np.float32)
+    dt = distance_transform_numba(binary_image, metric=metric_clean).astype(np.float32)
+
+    if binary_image.ndim == 2:
+        y_c, x_c, r_c, r_sq_c = _extract_maximal_balls_2d(dt, metric_clean)
+        result = _fast_granulometry_2d(binary_image.shape, y_c, x_c, r_sq_c, r_c, radii_f32, metric_clean)
+
+    elif binary_image.ndim == 3:
+        z_c, y_c, x_c, r_c, r_sq_c = _extract_maximal_balls_3d(dt, metric_clean)
+        result = _fast_granulometry_3d(binary_image.shape, z_c, y_c, x_c, r_sq_c, r_c, radii_f32, metric_clean)
+
+    else:
+        raise ValueError(f"Unsupported image dimension: {binary_image.ndim}D. Only 2D and 3D are supported.")
+
+    if output_filename is not None:
+        _write_granulometry_csv(binary_image, radii, result, metric_clean, output_filename)
+
+    return result
 
 
 def granulo_cupy(
@@ -169,288 +941,6 @@ def granulo_cupy(
         return vol, prob, opened_gpu
     else:
         return vol, prob
-
-
-def granulo(
-    image,
-    output=None,
-    selem="ball",
-    maxit=-1,
-    invert=False,
-    save_image=True,
-    maxsesize=6,
-    parallel=True,
-    normalize=True,
-    border_value=1,
-):
-
-    import csv
-
-    """Perform a granulometric analysis on 3D binary image
-    maxsesize: for sizes > maxsesize, replaces the erosion of size S by several erosion of size S//np.ceil(S/maxsesize)
-    if normalize is True, we normalize the probabilites by the total sum of deleted pixels and not by the total sum of pixels in the image
-    """
-
-    if invert:
-        image = (image + 1) % 2
-    else:
-        image = image % 2
-
-    nini = float(image.sum())
-    npix = nini
-    vol = []
-    diameters = []
-    i = 0
-    im_dims = image.shape
-    im_vol = np.prod(im_dims)
-
-    se = {"ball": skmorph.ball, "cube": skmorph.cube, "oct": skmorph.octahedron}.get(selem, skmorph.ball)
-    print("Granulometry by opening using {} structuring element".format(se))
-
-    if maxit < 0:
-        maxit = max(im_dims) // 2
-
-    print("Total number of pixels:", nini, "- Dimensions: ", image.shape)
-
-    opening = nd.morphology.binary_opening
-    erosion = nd.morphology.binary_erosion
-    dilation = nd.morphology.binary_dilation
-
-    if output:
-
-        if not output.endswith("csv"):
-            output = os.path.splitext(output)[0] + ".csv"
-
-        outputfile = open(output, "w")
-        writer = csv.writer(outputfile, dialect="excel")
-        writer.writerow(["Granulometry by opening"])
-        writer.writerow(["Inversion", str(invert)])
-        if not invert:
-            writer.writerow(["Fraction of pixels >0", str(float(nini) / float(im_vol))])
-            writer.writerow(["Number of pixels >0", str(int(nini))])
-        else:
-            writer.writerow(["Fraction of pixels = 0", str(float(nini) / float(im_vol))])
-            writer.writerow(["Number of pixels = 0", str(int(nini))])
-
-        writer.writerow(["Diameter", "pixel area", " probability", "cumulative"])
-
-    mode = None
-
-    #  Performs openings with se of increasing size until image is totally empty (i.e. black)
-    while npix > 0 and i < maxit:
-        i += 1
-        depth = i + 1
-        print("iteration {:3d}: ".format(i), end="")
-        if selem == "ball":
-            if i <= maxsesize:
-                if parallel:
-                    image = apply_parallel(
-                        opening,
-                        image,
-                        chunks=None,
-                        depth=depth,
-                        mode=mode,
-                        extra_keywords={"structure": se(i), "border_value": border_value},
-                        compute=True,
-                    )
-                else:
-                    image = nd.morphology.binary_opening(
-                        image, structure=se(i), iterations=1, border_value=border_value
-                    ).astype(np.uint8)
-            else:
-                n = int(np.ceil(i / maxsesize))
-                p = i % n
-                d = i // n
-                if p == 0:
-                    if parallel:
-                        image = apply_parallel(
-                            opening,
-                            image,
-                            chunks=None,
-                            depth=depth,
-                            mode=mode,
-                            extra_keywords={"structure": se(d), "iterations": n, "border_value": border_value},
-                            compute=True,
-                        )
-                    else:
-                        image = opening(image, structure=se(d), iterations=n, border_value=border_value).astype(
-                            np.uint8
-                        )
-                else:
-                    if parallel:
-                        image = apply_parallel(
-                            erosion,
-                            image,
-                            chunks=None,
-                            depth=depth,
-                            mode=mode,
-                            extra_keywords={"structure": se(d), "iterations": n - 1, "border_value": border_value},
-                            compute=True,
-                        )
-                        image = apply_parallel(
-                            erosion,
-                            image,
-                            chunks=None,
-                            depth=depth,
-                            mode=mode,
-                            extra_keywords={"structure": se(d + p), "iterations": 1, "border_value": border_value},
-                            compute=True,
-                        )
-                        image = apply_parallel(
-                            dilation,
-                            image,
-                            chunks=None,
-                            depth=depth,
-                            mode=mode,
-                            extra_keywords={"structure": se(d), "iterations": n - 1, "border_value": border_value},
-                            compute=True,
-                        )
-                        image = apply_parallel(
-                            dilation,
-                            image,
-                            chunks=None,
-                            depth=depth,
-                            mode=mode,
-                            extra_keywords={"structure": se(d + p), "iterations": 1, "border_value": border_value},
-                            compute=True,
-                        ).astype(np.uint8)
-                    else:
-                        image = erosion(image, structure=se(d), iterations=n - 1, border_value=border_value).astype(
-                            np.uint8
-                        )
-                        image = erosion(image, structure=se(d + p), border_value=border_value).astype(np.uint8)
-                        image = dilation(image, structure=se(d), iterations=n - 1, border_value=border_value).astype(
-                            np.uint8
-                        )
-                        image = dilation(image, structure=se(d + p), border_value=border_value).astype(np.uint8)
-
-        else:
-            # Cube or octahedron
-            size = 1 if selem == "oct" else 3
-
-            if parallel:
-                image = apply_parallel(
-                    opening,
-                    image,
-                    chunks=None,
-                    depth=depth,
-                    mode=mode,
-                    extra_keywords={"structure": se(size), "iterations": i, "border_value": border_value},
-                    compute=True,
-                )
-            else:
-                image = opening(image, structure=se(size), iterations=i, border_value=border_value).astype(np.uint8)
-
-        npixtemp = image.sum()
-        vol.append(npix - npixtemp)
-
-        print(npix - npixtemp, " pixels deleted, ", npixtemp, " pixels left")
-
-        npix = npixtemp
-        diameters.append(2 * i)
-
-    vol = np.array(vol)
-
-    if normalize:
-        prob = vol / vol.sum()
-    else:
-        prob = vol / nini
-
-    avg = np.average(np.array(diameters), weights=prob)
-    stdev = np.sqrt(np.average((np.array(diameters) - avg) ** 2, weights=prob))
-
-    if output:
-        for i, size in enumerate(diameters):
-            writer.writerow([size, vol[i], prob[i], prob[: i + 1].sum()])
-            outputfile.flush()
-
-        writer.writerow(["AVG:", avg])
-        writer.writerow(["STDEV:", stdev])
-
-    if save_image:
-        if output is None:
-            output_img_name = "granulo_img.h5"
-        else:
-            output_img_name = os.path.splitext(output)[0]
-        io.save_as_hdf5(image.astype(np.uint8), output_img_name)
-
-    return vol, prob
-
-
-def histogram(array, n=256):
-    """Return a visualization of the histogram of an image array"""
-    # histo=nd.measurements.histogram(array,bins=n)
-    import matplotlib.pyplot as plt
-
-    plt.hist(array.ravel(), n)
-    plt.grid(True)
-    plt.show()
-
-
-def fraction(array, threshold):
-    """Return the proportion of pixels with value below threshold"""
-    return np.where(array < threshold, 1.0, 0.0).sum() / array.size
-
-
-def granulomap1(input, se=None):
-    """Return in output the granulometry-by-opening map of the input
-    image with the structuring element se"""
-
-    i = 0
-    if se is None:
-        se = nd.generate_binary_structure(input.ndim, 1).astype(input.dtype)
-    output = np.copy(input)
-    # eroded=np.copy(input)
-    while input.max() > 0 and i < max(input.shape) / 2:
-        i += 1
-        input = nd.morphology.binary_opening(input, structure=se, iterations=i)
-        # eroded=nd.morphology.binary_erosion(eroded, structure=se,border_value=0)
-        # input=nd.morphology.binary_dilation(eroded,structure=se,iterations=i)
-        output += input
-    return output
-
-
-def granulomap2(extf, se=None):
-    """Return the reconstruction of the image from the extinction
-    function -- strictly equal to the granulomap... if se is the
-    same as the one used to compute the extinction function"""
-
-    if se is None:
-        se = nd.generate_binary_structure(extf.ndim, 1).astype(extf.dtype)
-    gmap = np.where(extf == 1, 1, 0)
-    for i in range(extf.max(), 1, -1):
-        gmap = np.maximum(
-            gmap,
-            i
-            * nd.morphology.binary_dilation(np.where(extf == i, 1, 0), structure=se, iterations=i - 1, border_value=0),
-        )
-    return gmap
-
-
-def extinction_function(array, se=None):
-    """Return an image with the centers of the maximal balls
-    (labeled by the iteration at which they are obtained) ==
-    extinction function"""
-    print("--- Computing the centers of the maximal balls ---")
-
-    # output=np.zeros(shape=array.shape).astype(array.dtype)
-    dim = array.ndim
-
-    if se is None:
-        se = nd.generate_binary_structure(dim, 1).astype(array.dtype)
-
-    output = array - nd.morphology.binary_opening(array, structure=se)
-    i = 0
-
-    while array.max() != 0:
-        i += 1
-        array = nd.morphology.binary_erosion(array, structure=se)
-        output += (i + 1) * (array - nd.morphology.binary_opening(array, structure=se))
-        # iu.view(output)
-        # print output.max()
-        # iu.view(output)
-
-    return output
 
 
 def pREV(array, n=1, nstep=10):
