@@ -764,7 +764,7 @@ def granulometry(
     binary_image: np.ndarray, radii: np.ndarray, metric="euclidean", output_filename: Optional[str] = None
 ) -> np.ndarray:
     """
-    Main wrapper to compute opening-based granulometry via a distance transform.
+    Main wrapper to compute granulometry via a distance transform.
     Automatically supports 2D and 3D binary arrays.
 
     Parameters
@@ -1148,7 +1148,7 @@ def granulometry_cupy(
     binary_image: np.ndarray, radii: np.ndarray, metric: str = "euclidean", output_filename: Optional[str] = None
 ) -> np.ndarray:
     """
-    GPU (CuPy) version of `granulometry`: opening-based granulometry via a
+    GPU (CuPy) version of `granulometry`: granulometry via a
     distance transform, for 2D and 3D binary arrays.
 
     The distance transform is computed with
@@ -1218,7 +1218,7 @@ def granulometry_cupy(
     return result
 
 
-def granulo_cupy(
+def granulo_by_opening_cupy(
     image, output=None, selem="ball", maxit=-1, invert=False, normalize=True, border_value=1, return_img=False
 ):
     """Compute the granulometry by opening of a 3-D binary image
@@ -1229,7 +1229,8 @@ def granulo_cupy(
     attributed to the first (smallest) radius that removes it, and the
     spectrum (deleted pixels per radius) is guaranteed non-negative and
     monotone, since each step is an anti-extensive opening of the previous
-    result.
+    result. Due to discretization effect, this functin does not give the same
+    results as the distance transform based approach.
 
     Parameters:
     -----------
