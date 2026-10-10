@@ -69,7 +69,7 @@ def view_scalar_field(data, mode="plane", low_t=1, high_t=None, colormap="gray",
         ``'iso'`` (defaults to ``data.max() / 2``).
     colormap : str, optional
         Matplotlib / PyVista colormap name.  Default ``'gray'``
-        (equivalent to the historical Mayavi ``'black-white'``).
+
     interactive : bool, optional
         If ``True``, force an interactive window (``Plotter(notebook=False,
         off_screen=False)``).  Default ``False`` (uses PyVista's
@@ -144,7 +144,7 @@ def view_scalar_field(data, mode="plane", low_t=1, high_t=None, colormap="gray",
         # Surface voxels only: foreground voxels that touch the
         # background.  Using binary_erosion is cheaper than a full
         # distance transform and avoids the border false-positives
-        # that the old Mayavi path introduced by sealing borders.
+
         binary = data > 0
         interior = nd.binary_erosion(binary)
         surface = binary & ~interior
