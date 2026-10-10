@@ -153,6 +153,28 @@ connectivity) to **both** opposite faces along that axis. The result
 keeps the input convention: `False` (0) where the pore percolates,
 `True` (1) elsewhere. Numba-accelerated via `pymiam.ops.label`.
 
+#### `extract_percolating_pixels_cupy`
+
+```python
+extract_percolating_pixels_cupy(im, face="x", connectivity="cityblock")
+```
+
+GPU (CuPy) version of `extract_percolating_pixels`, with the same
+signature, semantics and return convention. It runs the classical
+two-pass `binary_fill_holes` method (the original implementation)
+entirely on the GPU via `cupyx.scipy.ndimage`, so it is a drop-in for
+GPU-resident pipelines (accepts a `cupy.ndarray`, returns a
+`cupy.ndarray`, no host transfer). For binary inputs the result is
+bit-identical to the CPU version.
+
+> **Performance note:** the Numba CPU version (`extract_percolating_pixels`)
+> is a single O(N) union-find pass and is the fastest option overall.
+> The CuPy version is faster than the *original* scipy implementation, but
+> its two `binary_fill_holes` (BFS) passes scale with pore count and path
+> length, so it degrades relative to the Numba version at large volumes and
+> high porosity. Prefer the Numba version for pure speed; use the CuPy
+> version to keep a GPU pipeline on-device.
+
 ### `pREV`, `pslices`
 
 ```python

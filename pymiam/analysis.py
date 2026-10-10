@@ -1656,6 +1656,108 @@ def extract_percolating_pixels(im, face="x", connectivity="cityblock"):
     return ~percolating_mask
 
 
+def extract_percolating_pixels_cupy(im, face="x", connectivity="cityblock"):
+    """Extract percolating pores from a 3-D binary image (CuPy, GPU).
+
+    GPU version of `extract_percolating_pixels`.  A pore percolates along
+    an axis when it is connected (using the given connectivity) to **both**
+    opposite faces of the volume along that axis.  All non-percolating
+    pores are closed (set to 1).
+
+    The algorithm is the classical two-pass `binary_fill_holes` method
+    (the original implementation), executed entirely on the GPU via
+    `cupyx.scipy.ndimage`:
+
+    1. Pad the volume with solid (1) and seed the first face as pore (0);
+       `binary_fill_holes` then closes every pore not connected to that
+       face.
+    2. Close the first face and seed the opposite face, then run
+       `binary_fill_holes` again; the pores that survive both passes are
+       exactly those connected to **both** opposite faces.
+
+    This is equivalent to the single-pass union-find connected-component
+    labeling used by the CPU/Numba `extract_percolating_pixels`
+    (`_percolate_3d`); for binary inputs the results are identical.
+
+    Parameters
+    ----------
+    im : np.ndarray or cupy.ndarray
+        3-D binary image where 0 = pore (porosity) and 1 = solid.
+        A NumPy array is copied to the GPU; a CuPy array is used in place.
+        The input is never modified.
+    face : str, optional
+        Axis along which to check percolation: ``'x'``, ``'y'``, or
+        ``'z'`` (default ``'x'``).
+    connectivity : str, optional
+        ``'cityblock'`` (6-connectivity, default) or ``'chessboard'``
+        (26-connectivity).
+
+    Returns
+    -------
+    cupy.ndarray
+        Boolean array of the same shape as ``im`` (same convention as
+        the input): ``False`` where the pore percolates (connected to
+        both opposite faces, kept as porosity 0), ``True`` elsewhere
+        (solid, or non-percolating pore that has been closed).
+
+    Raises
+    ------
+    ValueError
+        If ``face`` is not one of ``'x'``, ``'y'``, ``'z'``, if
+        ``connectivity`` is not ``'cityblock'`` or ``'chessboard'``,
+        or if ``im`` does not have 3 dimensions.
+    ImportError
+        If cupy is not installed (`pip install pymiam[gpu]`).
+    """
+    if face not in ("x", "y", "z"):
+        raise ValueError(f"face must be 'x', 'y', or 'z' (got {face!r})")
+    if connectivity not in ("cityblock", "chessboard"):
+        raise ValueError(
+            f"connectivity must be 'cityblock' or 'chessboard' (got {connectivity!r})"
+        )
+
+    cp, _, _ = _import_cupy()
+    from cupyx.scipy.ndimage import binary_fill_holes, generate_binary_structure
+
+    im = cp.asanyarray(im)
+    if im.ndim != 3:
+        raise ValueError(f"Input must be 3-D (got {im.ndim} dimension(s))")
+
+    structure = generate_binary_structure(
+        im.ndim, 1 if connectivity == "cityblock" else im.ndim
+    )
+
+    # Pad with solid (1) so that only pores explicitly seeded on a face
+    # can survive the hole-filling passes.
+    temp = cp.pad(im, pad_width=1, mode="constant", constant_values=1)
+
+    # Pass 1: keep only the pores connected to the first face.
+    if face == "x":
+        temp[0, :, :] = 0
+    elif face == "y":
+        temp[:, 0, :] = 0
+    else:
+        temp[:, :, 0] = 0
+    temp = binary_fill_holes(temp, structure=structure)
+
+    # Pass 2: among those, keep only the pores also connected to the
+    # opposite face.
+    if face == "x":
+        temp[0, :, :] = 1
+        temp[-1, :, :] = 0
+    elif face == "y":
+        temp[:, 0, :] = 1
+        temp[:, -1, :] = 0
+    else:
+        temp[:, :, 0] = 1
+        temp[:, :, -1] = 0
+    temp = binary_fill_holes(temp, structure=structure)
+
+    # Unpad.  `binary_fill_holes` already returns bool, so the result
+    # keeps the input convention: False (0) = pore kept, True (1) = solid.
+    return temp[1:-1, 1:-1, 1:-1]
+
+
 def pslices(array, direction):
     """Compute frcation of non zero voxel in slices in given direction (either 0,1 or 2)"""
 
