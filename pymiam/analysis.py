@@ -1394,45 +1394,266 @@ def pREV(array, n=1, nstep=10):
     return res
 
 
+@njit(cache=True)
+def _percolate_3d(
+    pore: np.ndarray,
+    face_axis: int,
+    n_off: int,
+    offsets: np.ndarray,
+) -> np.ndarray:
+    """Find percolating pore voxels in a 3-D binary image.
+
+    A pore voxel percolates along ``face_axis`` when it belongs to a
+    connected component (under the given connectivity) that touches
+    **both** opposite faces along that axis.
+
+    The algorithm is a single-pass connected-component scan in C order
+    with union-find (the same technique as ``pymiam.ops.label``),
+    followed by a check of which component roots appear on both
+    opposite faces.  The result is a boolean mask, ``True`` where the
+    pore percolates.
+
+    Parameters
+    ----------
+    pore : (nz, ny, nx) bool array
+        ``True`` where pore.
+    face_axis : int
+        Axis (0, 1, or 2) along which percolation is checked.
+    n_off : int
+        Number of past-neighbor offsets.
+    offsets : (n_off, 3) int32 array
+        Past-neighbor displacements ``(dz, dy, dx)`` (those with
+        negative flat C-order offset).
+
+    Returns
+    -------
+    (nz, ny, nx) bool array
+        ``True`` where the pore percolates.
+    """
+    nz, ny, nx = pore.shape
+    size = pore.size
+
+    stride = np.empty(3, dtype=np.int64)
+    stride[2] = 1
+    stride[1] = nx
+    stride[0] = ny * nx
+
+    # --- single-pass labeling with union-find (C scan order) ---
+    labels = np.zeros(size, dtype=np.int32)
+    parent = np.empty(size + 1, dtype=np.int64)
+    next_label = 1
+
+    for flat in range(size):
+        if not pore.flat[flat]:
+            continue
+
+        # decompose flat index into (z, y, x)
+        z = flat // (ny * nx)
+        rem = flat % (ny * nx)
+        y = rem // nx
+        x = rem % nx
+
+        root = -1
+        for k in range(n_off):
+            dz = int(offsets[k, 0])
+            dy = int(offsets[k, 1])
+            dx = int(offsets[k, 2])
+            nz_ = z + dz
+            ny_ = y + dy
+            nx_ = x + dx
+            if nz_ < 0 or nz_ >= nz or ny_ < 0 or ny_ >= ny or nx_ < 0 or nx_ >= nx:
+                continue
+            nflat = nz_ * (ny * nx) + ny_ * nx + nx_
+            l = labels[nflat]
+            if l > 0:
+                if root < 0:
+                    root = l
+                else:
+                    # union-find: merge root and l, keep the smaller
+                    ra = root
+                    while parent[ra] != ra:
+                        parent[ra] = parent[parent[ra]]
+                        ra = parent[ra]
+                    rb = l
+                    while parent[rb] != rb:
+                        parent[rb] = parent[parent[rb]]
+                        rb = parent[rb]
+                    if ra != rb:
+                        if ra > rb:
+                            ra, rb = rb, ra
+                        parent[rb] = ra
+                        root = ra
+        if root < 0:
+            parent[next_label] = next_label
+            root = next_label
+            next_label += 1
+        labels[flat] = root
+
+    # --- resolve final labels ---
+    # Map each component root to a compact id, then check face presence
+    ncomp = next_label - 1
+    if ncomp == 0:
+        return np.zeros((nz, ny, nx), dtype=np.bool_)
+
+    rootmap = np.zeros(next_label, dtype=np.int64)
+    nfinal = 0
+    for lid in range(1, next_label):
+        # find root of lid
+        r = lid
+        while parent[r] != r:
+            parent[r] = parent[parent[r]]
+            r = parent[r]
+        if r == lid:
+            nfinal += 1
+            rootmap[lid] = nfinal
+
+    # relabel
+    final_labels = np.empty(size, dtype=np.int32)
+    for flat in range(size):
+        l = labels[flat]
+        if l > 0:
+            r = l
+            while parent[r] != r:
+                parent[r] = parent[parent[r]]
+                r = parent[r]
+            final_labels[flat] = rootmap[r]
+        else:
+            final_labels[flat] = 0
+
+    # --- check which components touch both opposite faces ---
+    touch0 = np.zeros(nfinal + 1, dtype=np.bool_)
+    touch1 = np.zeros(nfinal + 1, dtype=np.bool_)
+
+    if face_axis == 0:
+        for y in range(ny):
+            for x in range(nx):
+                l0 = final_labels[0 * (ny * nx) + y * nx + x]
+                l1 = final_labels[(nz - 1) * (ny * nx) + y * nx + x]
+                if l0 > 0:
+                    touch0[l0] = True
+                if l1 > 0:
+                    touch1[l1] = True
+    elif face_axis == 1:
+        for z in range(nz):
+            for x in range(nx):
+                l0 = final_labels[z * (ny * nx) + 0 * nx + x]
+                l1 = final_labels[z * (ny * nx) + (ny - 1) * nx + x]
+                if l0 > 0:
+                    touch0[l0] = True
+                if l1 > 0:
+                    touch1[l1] = True
+    else:
+        for z in range(nz):
+            for y in range(ny):
+                l0 = final_labels[z * (ny * nx) + y * nx + 0]
+                l1 = final_labels[z * (ny * nx) + y * nx + (nx - 1)]
+                if l0 > 0:
+                    touch0[l0] = True
+                if l1 > 0:
+                    touch1[l1] = True
+
+    # percolating = components touching both faces
+    percolating = np.zeros(nfinal + 1, dtype=np.bool_)
+    for c in range(1, nfinal + 1):
+        if touch0[c] and touch1[c]:
+            percolating[c] = True
+
+    # build output mask
+    out = np.zeros((nz, ny, nx), dtype=np.bool_)
+    for flat in range(size):
+        l = final_labels[flat]
+        if l > 0 and percolating[l]:
+            out.flat[flat] = True
+    return out
+
+
 def extract_percolating_pixels(im, face="x", connectivity="cityblock"):
-    """im is a binary image where porosity value is 0
-    Close the porosity which is not connected to the given opposite faces ('x', 'y' or 'z')"""
+    """Extract percolating pores from a 3-D binary image (Numba).
 
-    if face not in ["x", "y", "z"]:
-        print("face (str) must be 'x', 'y' or 'z'. Aborting")
-        return im
+    A pore percolates along an axis when it is connected (using the
+    given connectivity) to **both** opposite faces of the volume along
+    that axis.  All non-percolating pores are closed (set to 1).
 
+    Parameters
+    ----------
+    im : np.ndarray
+        3-D binary image where 0 = pore (porosity) and 1 = solid.
+        The input is never modified.
+    face : str, optional
+        Axis along which to check percolation: ``'x'``, ``'y'``, or
+        ``'z'`` (default ``'x'``).
+    connectivity : str, optional
+        ``'cityblock'`` (6-connectivity, default) or ``'chessboard'``
+        (26-connectivity).
+
+    Returns
+    -------
+    np.ndarray
+        Boolean array of the same shape as ``im`` (same convention as
+        the input): ``False`` where the pore percolates (connected to
+        both opposite faces, kept as porosity 0), ``True`` elsewhere
+        (solid, or non-percolating pore that has been closed).
+
+    Raises
+    ------
+    ValueError
+        If ``face`` is not one of ``'x'``, ``'y'``, ``'z'``, if
+        ``connectivity`` is not ``'cityblock'`` or ``'chessboard'``,
+        or if ``im`` does not have 3 dimensions.
+
+    Notes
+    -----
+    The core operation is a Numba-compiled single-pass connected-component
+    labeling with union-find (``_percolate_3d``), followed by a check of
+    which component roots appear on both opposite faces.  This is
+    equivalent to the classical two-pass ``binary_fill_holes`` approach
+    but avoids the padding step and the Python overhead of
+    ``scipy.ndimage``.
+    """
+    if face not in ("x", "y", "z"):
+        raise ValueError(f"face must be 'x', 'y', or 'z' (got {face!r})")
+    if connectivity not in ("cityblock", "chessboard"):
+        raise ValueError(
+            f"connectivity must be 'cityblock' or 'chessboard' (got {connectivity!r})"
+        )
+
+    im = np.asanyarray(im)
+    if im.ndim != 3:
+        raise ValueError(f"Input must be 3-D (got {im.ndim} dimension(s))")
+
+    face_axis = {"x": 0, "y": 1, "z": 2}[face]
+    nz, ny, nx = im.shape
+
+    # Compute past-neighbor offsets (negative flat C-order offset)
+    # for the single-pass union-find labeling.
     if connectivity == "cityblock":
-        struct = nd.generate_binary_structure(im.ndim, 1)
-    elif connectivity == "chessboard":
-        struct = nd.generate_binary_structure(im.ndim, im.ndim)
+        all_offs = [
+            (-1, 0, 0), (1, 0, 0),
+            (0, -1, 0), (0, 1, 0),
+            (0, 0, -1), (0, 0, 1),
+        ]
+    else:
+        all_offs = [
+            (dz, dy, dx)
+            for dz in (-1, 0, 1)
+            for dy in (-1, 0, 1)
+            for dx in (-1, 0, 1)
+            if not (dz == 0 and dy == 0 and dx == 0)
+        ]
 
-    temp = np.pad(im, pad_width=1, mode="constant", constant_values=1)
+    # Keep only the past neighbors (negative flat offset in C order)
+    past = [
+        (dz, dy, dx) for dz, dy, dx in all_offs
+        if dz * ny * nx + dy * nx + dx < 0
+    ]
+    offsets = np.array(past, dtype=np.int32)
+    n_off = offsets.shape[0]
 
-    # First pass
-    if face == "x":
-        temp[0, :, :] = 0
-    elif face == "y":
-        temp[:, 0, :] = 0
-    elif face == "z":
-        temp[:, :, 0] = 0
+    pore = im == 0
+    percolating_mask = _percolate_3d(pore, face_axis, n_off, offsets)
 
-    temp = nd.binary_fill_holes(temp, structure=struct)
-
-    # Second pass
-    if face == "x":
-        temp[0, :, :] = 1
-        temp[-1, :, :] = 0
-    elif face == "y":
-        temp[:, 0, :] = 1
-        temp[:, -1, :] = 0
-    elif face == "z":
-        temp[:, :, 0] = 1
-        temp[:, :, -1] = 0
-
-    temp = nd.binary_fill_holes(temp, structure=struct)
-
-    return temp[1:-1, 1:-1, 1:-1]
+    # Match the input convention: porosity = False (0), solid = True (1).
+    return ~percolating_mask
 
 
 def pslices(array, direction):

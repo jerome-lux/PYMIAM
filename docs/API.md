@@ -145,9 +145,13 @@ voxel, and 0 on the background. This is the distance map used by
 extract_percolating_pixels(im, face="x", connectivity="cityblock")
 ```
 
-For a binary image where the porosity has value 0, return the porosity
-that is connected across the two opposite faces along `face`
-(`'x'`, `'y'` or `'z'`).
+For a 3-D binary image where porosity = 0 and solid = 1, return the
+image with non-percolating porosity closed (set to 1). A pore
+percolates along `face` (`'x'`, `'y'` or `'z'`) when it is connected
+(using `connectivity`: `'cityblock'` = 6- or `'chessboard'` = 26-
+connectivity) to **both** opposite faces along that axis. The result
+keeps the input convention: `False` (0) where the pore percolates,
+`True` (1) elsewhere. Numba-accelerated via `pymiam.ops.label`.
 
 ### `pREV`, `pslices`
 
