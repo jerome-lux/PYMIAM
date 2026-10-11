@@ -14,7 +14,7 @@ and interpret the results. It is not a porting or debugging log.
 | module | purpose |
 |---|---|
 | `pymiam.analysis` | granulometry (distance-transform and opening based), distance transform, percolation, porosity-in-slices |
-| `pymiam.ops` | low-level morphological primitives (dilation, erosion, reconstruction, labeling, Gaussian) |
+| `pymiam.ops` | low-level morphological primitives (dilation, erosion, opening, closing, reconstruction, labeling, Gaussian) |
 | `pymiam.filters` | higher-level filters built on `ops` (holes, regional extrema, sharpening, anisotropic diffusion, …) |
 | `pymiam.local_orientations` | local orientation / anisotropy vector fields + CLI |
 | `pymiam.io` | unified VTK / HDF5 / NumPy read-write, raw binary, run-metadata sidecar |
@@ -203,6 +203,25 @@ Grey-level dilation (local maximum) and erosion (local minimum) over a
 `footprint`. Binary or grayscale, 2-D and 3-D. Parameters mirror
 `scipy.ndimage.grey_dilation` / `grey_erosion`
 (`mode ∈ {reflect, constant, nearest, mirror, wrap}`, `cval`, `origin`).
+
+### `opening` / `closing`
+
+```python
+opening(input, footprint=None, output=None, mode="reflect", cval=0.0)
+closing(input, footprint=None, output=None, mode="reflect", cval=0.0)
+```
+
+Grey-level opening (`dilation(erosion(input))`) and closing
+(`erosion(dilation(input))`). The parameter list and order mirror
+`scipy.ndimage.grey_opening` / `grey_closing` exactly, so the calls are a
+drop-in substitute; the result is **bit-identical** to the scipy version
+(they are the same composition scipy performs internally). Binary or
+grayscale, 2-D and 3-D, Numba-accelerated via `dilation`/`erosion`.
+
+- `footprint=None` uses the all-ones `3×3[×3]` structuring element (the
+  local default, matching `dilation`/`erosion` above).
+- `output` is an optional array to receive the result (may be `input`
+  itself for an in-place call, as in scipy).
 
 ### `gaussian_filter`
 

@@ -416,6 +416,77 @@ def erosion(input, footprint=None, mode="reflect", cval=0.0, output=None, origin
 
 
 # ---------------------------------------------------------------------------
+# Public API : opening / closing (scipy.ndimage parameter order)
+# ---------------------------------------------------------------------------
+def opening(input, footprint=None, output=None, mode="reflect", cval=0.0):
+    """Grey-level opening: erosion followed by dilation.
+
+    Parameters mirror ``scipy.ndimage.grey_opening`` exactly:
+      * ``input``     : array_like image (binary or grayscale).
+      * ``footprint`` : structuring element (default the all-ones 3x3[x3]).
+      * ``output``    : optional array to receive the result.
+      * ``mode``      : {'reflect', 'constant', 'nearest', 'mirror', 'wrap'},
+                        default ``'reflect'``.
+      * ``cval``      : value used in ``'constant'`` mode, default ``0.0``.
+
+    ``opening(input)`` is ``dilation(erosion(input))`` with the same
+    ``footprint``, ``mode`` and ``cval`` -- the same composition scipy
+    performs internally. Works for binary and grayscale images, in 2-D and
+    3-D. Numba-accelerated via :func:`erosion` / :func:`dilation` when
+    available, otherwise falls back to ``scipy.ndimage``.
+    """
+    input = np.asarray(input)
+    ndim = input.ndim
+    if footprint is None:
+        footprint = _default_footprint(ndim)
+    footprint = np.asanyarray(footprint) != 0
+    if footprint.ndim != ndim:
+        raise ValueError("footprint dimensionality does not match input")
+
+    eroded = erosion(input, footprint=footprint, mode=mode, cval=cval)
+    result = dilation(eroded, footprint=footprint, mode=mode, cval=cval)
+
+    if output is not None:
+        np.copyto(output, result)
+        return output
+    return result
+
+
+def closing(input, footprint=None, output=None, mode="reflect", cval=0.0):
+    """Grey-level closing: dilation followed by erosion.
+
+    Parameters mirror ``scipy.ndimage.grey_closing`` exactly:
+      * ``input``     : array_like image (binary or grayscale).
+      * ``footprint`` : structuring element (default the all-ones 3x3[x3]).
+      * ``output``    : optional array to receive the result.
+      * ``mode``      : {'reflect', 'constant', 'nearest', 'mirror', 'wrap'},
+                        default ``'reflect'``.
+      * ``cval``      : value used in ``'constant'`` mode, default ``0.0``.
+
+    ``closing(input)`` is ``erosion(dilation(input))`` with the same
+    ``footprint``, ``mode`` and ``cval`` -- the same composition scipy
+    performs internally. Works for binary and grayscale images, in 2-D and
+    3-D. Numba-accelerated via :func:`dilation` / :func:`erosion` when
+    available, otherwise falls back to ``scipy.ndimage``.
+    """
+    input = np.asarray(input)
+    ndim = input.ndim
+    if footprint is None:
+        footprint = _default_footprint(ndim)
+    footprint = np.asanyarray(footprint) != 0
+    if footprint.ndim != ndim:
+        raise ValueError("footprint dimensionality does not match input")
+
+    dilated = dilation(input, footprint=footprint, mode=mode, cval=cval)
+    result = erosion(dilated, footprint=footprint, mode=mode, cval=cval)
+
+    if output is not None:
+        np.copyto(output, result)
+        return output
+    return result
+
+
+# ---------------------------------------------------------------------------
 # Public API : morphological reconstruction (infrec / supre...
 # ---------------------------------------------------------------------------
 def infrec(input, marker, connectivity="chessboard"):
