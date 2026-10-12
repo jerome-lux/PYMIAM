@@ -5,15 +5,19 @@ sequential-opening granulometry.
 
 Two definitions of the granulometry by opening are compared:
 
-  * **DT / local-thickness** -- ``granulometry_dt_cupy``: a pixel survives the
-    opening of radius ``r`` iff it lies in a disk/sphere of radius ``>= r``
-    inscribed in the foreground (inscribed-ball definition, computed from the
-    Euclidean distance transform).
+  * **DT / local-thickness** -- ``granulometry_dt_cupy`` (GPU) and its
+    CPU counterpart ``granulometry_dt_numba`` (same result, verified by
+    ``tests/compare_dt_numba_vs_cupy.py`` and by the parity check below):
+    a pixel survives the opening of radius ``r`` iff it lies in a
+    disk/sphere of radius ``>= r`` inscribed in the foreground
+    (inscribed-ball definition, computed from the Euclidean distance
+    transform).
   * **sequential opening** -- ``granulo_by_opening_cupy`` (3-D) and its 2-D
     disk analog: the opening at radius ``i`` is applied to the *previous*
     result (each step anti-extensive).
 
-Both are GPU (CuPy).  The script produces:
+The DT definition is computed on GPU (CuPy), with a quick parity check
+against its CPU (Numba) counterpart.  The script produces:
 
   * **2-D** -- a side-by-side peeling video (DT vs opening) and the spectrum
     plot.  The two definitions generally **differ** (the inscribed-ball one
@@ -212,6 +216,21 @@ def _time(fn, *args, n=1, **kw):
     return best, out
 
 
+def check_dt_parity(I, **kw):
+    """Check that granulometry_dt_numba (CPU) matches
+    granulometry_dt_cupy (GPU) on the same image (same spectrum)."""
+    with contextlib.redirect_stdout(io.StringIO()):
+        vn, _ = A.granulometry_dt_numba(I, **kw)
+        vc, _ = A.granulometry_dt_cupy(I, **kw)
+    vn = np.asarray(vn, dtype=np.float64)
+    vc = np.asarray(vc, dtype=np.float64)
+    max_diff = int(np.abs(vn - vc).max()) if vn.size else 0
+    ok = bool(len(vn) == len(vc) and max_diff <= max(2, 0.01 * vn.sum()))
+    print("  DT parity   : %s (granulometry_dt_numba vs _cupy, "
+          "|diff|max=%d)" % ("OK" if ok else "FAIL", max_diff))
+    return ok
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--size2d", type=int, default=256)
@@ -237,6 +256,9 @@ def main():
     vol_dt2 = np.asarray(vol_dt2, dtype=np.float64)
     M2 = len(vol_dt2)
     rr_dt = np.where(fg2, np.asarray(lt2.get()).astype(np.int32) + 1, 0)
+
+    # CPU (Numba) DT counterpart must give the same spectrum
+    parity2_ok = check_dt_parity(I2)
 
     # sequential opening, same number of radii
     t_op2, (R_op2, vol_op2) = _time(opening_2d, I2, M2, n=3)
@@ -281,6 +303,7 @@ def main():
         "dt_s": round(t_dt2, 5), "opening_s": round(t_op2, 5),
         "speedup": round(t_op2 / t_dt2, 3) if t_dt2 else None,
         "dt_deleted": int(vol_dt2.sum()), "opening_deleted": int(vol_op2.sum()),
+        "dt_parity_ok": parity2_ok,
         "dt_spectrum": [int(v) for v in vol_dt2.tolist()],
         "opening_spectrum": [int(v) for v in vol_op2.tolist()],
     }
@@ -295,6 +318,9 @@ def main():
     # DT definition (3-D)
     t_dt3, (vol_dt3, prob_dt3) = _time(A.granulometry_dt_cupy, I3, n=1)
     vol_dt3 = np.asarray(vol_dt3, dtype=np.float64)
+
+    # CPU (Numba) DT counterpart must give the same spectrum
+    parity3_ok = check_dt_parity(I3)
 
     # sequential opening (granulo_by_opening_cupy)
     t_op3, (vol_op3, prob_op3) = _time(A.granulo_by_opening_cupy, I3, n=3)
@@ -324,6 +350,7 @@ def main():
         "dt_s": round(t_dt3, 5), "opening_s": round(t_op3, 5),
         "speedup": round(t_op3 / t_dt3, 3) if t_dt3 else None,
         "dt_deleted": int(vol_dt3.sum()), "opening_deleted": int(vol_op3.sum()),
+        "dt_parity_ok": parity3_ok,
         "dt_spectrum": [int(v) for v in vdt3.tolist()],
         "opening_spectrum": [int(v) for v in vop3.tolist()],
     }
@@ -335,10 +362,12 @@ def main():
 
     print("=" * 72)
     print("SUMMARY")
-    print("  2-D : DT %.3f s   opening %.3f s   speedup %.2f x"
-          % (t_dt2, t_op2, t_op2 / t_dt2 if t_dt2 else float("nan")))
-    print("  3-D : DT %.3f s   opening %.3f s   speedup %.2f x"
-          % (t_dt3, t_op3, t_op3 / t_dt3 if t_dt3 else float("nan")))
+    print("  2-D : DT %.3f s   opening %.3f s   speedup %.2f x   DT parity %s"
+          % (t_dt2, t_op2, t_op2 / t_dt2 if t_dt2 else float("nan"),
+             "OK" if parity2_ok else "FAIL"))
+    print("  3-D : DT %.3f s   opening %.3f s   speedup %.2f x   DT parity %s"
+          % (t_dt3, t_op3, t_op3 / t_dt3 if t_dt3 else float("nan"),
+             "OK" if parity3_ok else "FAIL"))
     print("outputs in:", args.outdir)
 
 

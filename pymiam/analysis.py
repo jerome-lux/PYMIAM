@@ -1485,6 +1485,155 @@ def extract_percolating_pixels_cupy(im, face="x", connectivity="cityblock"):
     return temp[1:-1, 1:-1, 1:-1]
 
 
+def granulometry_dt_numba(
+    image, output=None, maxit=-1, invert=False, normalize=True, border_value=1, return_img=False
+):
+    """Granulometry by distance transform (local thickness) on CPU (Numba).
+
+    CPU (Numba) counterpart of :func:`granulometry_dt_cupy`: it runs the
+    exact same algorithm, but the Euclidean distance transforms are the
+    Numba kernels :func:`_edt_2d` / :func:`_edt_3d` of this module
+    (Felzenszwalb-Huttenlocher per-axis envelope) and the boolean
+    bookkeeping is plain NumPy instead of CuPy. It is intended to return
+    the same result as the GPU version (both work in float32).
+
+    Single function merging the local-thickness computation and the
+    granulometry curve, with the same input parameters and return convention
+    as ``granulometry_by_opening`` / ``granulo_by_opening_cupy`` (except
+    ``selem``, which does not apply to a Euclidean distance-transform
+    definition).
+
+    Definition
+    ----------
+    A pixel survives the opening of radius ``r`` iff it lies in a disk
+    (2-D) / sphere (3-D) of radius ``>= r`` inscribed in the foreground; its
+    local thickness ``LT(p) = max{ r : p in opening_r }`` where
+    ``opening_r = dilation by a disk/sphere of radius r of { DT >= r }``.
+    The openings are nested, so processing radii in descending order and
+    assigning ``r`` to the pixels not labelled yet gives the maximum directly.
+
+    A pixel with ``LT = L`` is deleted at radius ``L + 1``, hence the
+    spectrum ``vol[k] = #{ LT == k }`` (pixels deleted at radius ``k + 1``).
+
+    Parameters:
+    -----------
+    image : np.ndarray
+        2-D or 3-D binary input image (nonzero = foreground).
+    output : str, optional
+        Path of the output CSV file.
+    maxit : int
+        Maximum radius (number of iterations). If < 0, uses ``floor(max(DT)) + 1``.
+    invert : bool
+        If True, invert the phases (0 and 1).
+    normalize : bool
+        If True, normalize by the deleted pixels, else by the initial pixels.
+    border_value : int
+        Border value for the morphology: 1 (default) treats the image border
+        as transparent (lenient, as in scipy's EDT); 0 treats it as background
+        (objects touching the border are eroded on that side too).
+    return_img : bool
+        If True, also return the local-thickness map.
+    """
+    import csv
+
+    # Inversion if needed (kept on the CPU as a uint8 NumPy array)
+    img = np.array(image, dtype=np.uint8)
+    if invert:
+        img = (img + 1) % 2
+    else:
+        img = img % 2
+
+    if img.ndim not in (2, 3):
+        raise ValueError(
+            "granulometry_dt_numba expects a 2-D or 3-D image, got ndim=%d"
+            % img.ndim
+        )
+
+    _edt = _edt_2d if img.ndim == 2 else _edt_3d
+
+    fg = img.astype(np.bool_)
+    nini = float(img.sum())
+    im_dims = img.shape
+
+    print("Total pixels: %s - Dimensions: %s" % (nini, im_dims))
+
+    if nini == 0:
+        print("No pixel was deleted. Check your thresholds or your image size.")
+        return [], []
+
+    # border_value -> distance-transform border convention
+    border_is_background = (border_value == 0)
+    if border_is_background:
+        work = np.pad(fg, 1, mode="constant", constant_values=0)
+    else:
+        work = fg
+
+    # distance of each foreground pixel to the nearest background pixel
+    dt = _edt(work).astype(np.float32)
+    r_max = int(math.floor(float(dt.max())))
+
+    # A pixel with LT = L is deleted at radius L + 1, so the largest deletion
+    # radius is r_max + 1; the auto maxit must reach it (like the sequential
+    # opening, where a disk of radius R pops at radius R + 1).
+    if maxit < 0:
+        maxit = r_max + 1
+    n_r = min(r_max, maxit)
+    if n_r < 1:
+        print("No pixel was deleted. Check your thresholds or your image size.")
+        return [], []
+
+    # ---- local thickness (largest inscribed-disk radius per pixel) -------
+    radii_host = np.arange(1, n_r + 1, dtype=np.float32)[::-1].tolist()
+
+    lt = np.zeros(work.shape, dtype=np.float32)
+    for r in radii_host:
+        # erosion of the foreground by a disk of radius r
+        centers = dt >= r
+        # distance of each pixel to the nearest center
+        d_to_centers = _edt(~centers)
+        # opening_r = dilation of the centers by a disk of radius r
+        opened = (d_to_centers <= r) & work
+        # Descending radii: the first radius that reaches a pixel is the maximum.
+        newly = opened & (lt == 0)
+        lt = np.where(newly, np.float32(r), lt)
+
+    if border_is_background:
+        lt = lt[tuple(slice(1, -1) for _ in range(lt.ndim))]
+
+    # ---- spectrum: pixels deleted at each radius --------------------------
+    # vol[k] = #{ LT == k } (a pixel with LT = k is deleted at radius k + 1).
+    lt_vals = lt[fg]
+    hist = np.bincount(lt_vals.astype(np.int32), minlength=maxit)
+    vol = np.asarray(hist[:maxit], dtype=np.float64)
+    diameters = 2 * np.arange(1, maxit + 1, dtype=np.float64)
+
+    if vol.sum() == 0:
+        print("No pixel was deleted. Check your thresholds or your image size.")
+        return [], []
+
+    prob = vol / vol.sum() if normalize else vol / nini
+    avg = np.average(diameters, weights=prob)
+    stdev = np.sqrt(np.average((diameters - avg) ** 2, weights=prob))
+
+    # ---- CSV output -------------------------------------------------------
+    if output:
+        if not output.endswith(".csv"):
+            output = os.path.splitext(output)[0] + ".csv"
+        with open(output, "w", newline="") as outputfile:
+            writer = csv.writer(outputfile, dialect="excel")
+            writer.writerow(["Granulometry by distance transform (Numba)"])
+            writer.writerow(["Diameter", "pixel area", "probability", "cumulative"])
+            for idx, size in enumerate(diameters):
+                writer.writerow([size, vol[idx], prob[idx], prob[: idx + 1].sum()])
+            writer.writerow(["AVG:", avg])
+            writer.writerow(["STDEV:", stdev])
+
+    if return_img:
+        return vol, prob, lt
+    else:
+        return vol, prob
+
+
 def granulometry_dt_cupy(
     image, output=None, maxit=-1, invert=False, normalize=True, border_value=1, return_img=False
 ):
