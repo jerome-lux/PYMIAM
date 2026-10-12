@@ -20,11 +20,13 @@
 #       MA 02110-1301, USA.
 
 from typing import Optional
+import math
 import numpy as np
 import scipy.ndimage as nd
 import skimage.morphology as skmorph
 from skimage.util import apply_parallel
 from . import io
+from .ops import erosion, dilation
 import os
 from numba import njit, prange
 
@@ -38,19 +40,23 @@ from numba import njit, prange
 def _import_cupy():
     """Import cupy and its morphological tools on demand.
 
-    Returns (cp, binary_erosion, binary_dilation). Raises an
-    `ImportError` with an explicit message if cupy is absent --
+    Returns (cp, binary_erosion, binary_dilation, distance_transform_edt).
+    Raises an `ImportError` with an explicit message if cupy is absent --
     only at call time, never at module import.
     """
     try:
         import cupy as cp
-        from cupyx.scipy.ndimage import binary_erosion, binary_dilation
+        from cupyx.scipy.ndimage import (
+            binary_erosion,
+            binary_dilation,
+            distance_transform_edt,
+        )
     except ImportError as exc:
         raise ImportError(
             "cupy is required for this function: install it with "
             "`pip install pymiam[gpu]` (cupy is absent: %s)." % exc
         ) from exc
-    return cp, binary_erosion, binary_dilation
+    return cp, binary_erosion, binary_dilation, distance_transform_edt
 
 
 # ==============================================================================
@@ -430,84 +436,6 @@ def _extract_maximal_balls_2d(dt: np.ndarray, metric: str) -> tuple[np.ndarray, 
     return y_final, x_final, r_final, r_sq_final
 
 
-@njit(parallel=True, fastmath=True)
-def _fast_granulometry_2d(
-    shape: tuple[int, int],
-    y_centers: np.ndarray,
-    x_centers: np.ndarray,
-    r_sq_centers: np.ndarray,
-    r_centers: np.ndarray,
-    radii_to_eval: np.ndarray,
-    metric: str,
-) -> np.ndarray:
-    """
-    Compute cumulative pixel volume passing for each radius in 2D.
-
-    Parameters
-    ----------
-    shape : tuple[int, int]
-        Dimensions (ny, nx) of the image.
-    y_centers : np.ndarray
-        Y coordinates of maximal balls.
-    x_centers : np.ndarray
-        X coordinates of maximal balls.
-    r_sq_centers : np.ndarray
-        Squared radii of maximal balls.
-    r_centers : np.ndarray
-        Radii of maximal balls.
-    radii_to_eval : np.ndarray
-        Opening radii to evaluate.
-    metric : str
-        'euclidean', 'taxicab' or 'chessboard'. Determines the "inside the
-        ball" test; must match the metric of the distance transform.
-
-    Returns
-    -------
-    np.ndarray
-        Cumulative volume remaining for each radius.
-    """
-    ny, nx = shape
-    n_radii = len(radii_to_eval)
-    volumes = np.zeros(n_radii, dtype=np.int64)
-    n_balls = len(y_centers)
-    use_taxi = metric == "taxicab"
-    use_chess = metric == "chessboard"
-
-    for k in prange(n_radii):
-        r_thresh = radii_to_eval[k]
-        grid = np.zeros((ny, nx), dtype=np.bool_)
-
-        for i in range(n_balls):
-            if r_centers[i] < r_thresh:
-                continue
-
-            yc, xc = y_centers[i], x_centers[i]
-            r, r_sq = r_centers[i], r_sq_centers[i]
-
-            y_min = max(0, int(yc - r))
-            y_max = min(ny, int(yc + r + 1))
-            x_min = max(0, int(xc - r))
-            x_max = min(nx, int(xc + r + 1))
-
-            for y in range(y_min, y_max):
-                dy = abs(y - yc)
-                dy_sq = dy * dy
-                for x in range(x_min, x_max):
-                    dx = abs(x - xc)
-                    if use_chess:
-                        inside = max(dy, dx) <= r
-                    elif use_taxi:
-                        inside = dy + dx <= r
-                    else:
-                        inside = (dy_sq + dx * dx) <= r_sq
-                    if inside:
-                        grid[y, x] = True
-
-        volumes[k] = np.sum(grid)
-
-    return volumes
-
-
 # ==============================================================================
 # 3D IMPLEMENTATION
 # ==============================================================================
@@ -621,92 +549,6 @@ def _extract_maximal_balls_3d(
     return z_final, y_final, x_final, r_final, r_sq_final
 
 
-@njit(parallel=True, fastmath=True)
-def _fast_granulometry_3d(
-    shape: tuple[int, int, int],
-    z_centers: np.ndarray,
-    y_centers: np.ndarray,
-    x_centers: np.ndarray,
-    r_sq_centers: np.ndarray,
-    r_centers: np.ndarray,
-    radii_to_eval: np.ndarray,
-    metric: str,
-) -> np.ndarray:
-    """
-    Compute cumulative voxel volume passing for each radius in 3D.
-
-    Parameters
-    ----------
-    shape : tuple[int, int, int]
-        Dimensions (nz, ny, nx) of the volume.
-    z_centers : np.ndarray
-        Z coordinates of maximal spheres.
-    y_centers : np.ndarray
-        Y coordinates of maximal spheres.
-    x_centers : np.ndarray
-        X coordinates of maximal spheres.
-    r_sq_centers : np.ndarray
-        Squared radii of maximal spheres.
-    r_centers : np.ndarray
-        Radii of maximal spheres.
-    radii_to_eval : np.ndarray
-        Opening radii to evaluate.
-    metric : str
-        'euclidean', 'taxicab' or 'chessboard'. Determines the "inside the
-        ball" test; must match the metric of the distance transform.
-
-    Returns
-    -------
-    np.ndarray
-        Cumulative volume remaining for each radius.
-    """
-    nz, ny, nx = shape
-    n_radii = len(radii_to_eval)
-    volumes = np.zeros(n_radii, dtype=np.int64)
-    n_balls = len(z_centers)
-    use_taxi = metric == "taxicab"
-    use_chess = metric == "chessboard"
-
-    for k in prange(n_radii):
-        r_thresh = radii_to_eval[k]
-        grid = np.zeros((nz, ny, nx), dtype=np.bool_)
-
-        for i in range(n_balls):
-            if r_centers[i] < r_thresh:
-                continue
-
-            zc, yc, xc = z_centers[i], y_centers[i], x_centers[i]
-            r, r_sq = r_centers[i], r_sq_centers[i]
-
-            z_min = max(0, int(zc - r))
-            z_max = min(nz, int(zc + r + 1))
-            y_min = max(0, int(yc - r))
-            y_max = min(ny, int(yc + r + 1))
-            x_min = max(0, int(xc - r))
-            x_max = min(nx, int(xc + r + 1))
-
-            for z in range(z_min, z_max):
-                dz = abs(z - zc)
-                dz_sq = dz * dz
-                for y in range(y_min, y_max):
-                    dy = abs(y - yc)
-                    dy_dz_sq = dz_sq + dy * dy
-                    for x in range(x_min, x_max):
-                        dx = abs(x - xc)
-                        if use_chess:
-                            inside = max(dz, max(dy, dx)) <= r
-                        elif use_taxi:
-                            inside = dz + dy + dx <= r
-                        else:
-                            inside = (dy_dz_sq + dx * dx) <= r_sq
-                        if inside:
-                            grid[z, y, x] = True
-
-        volumes[k] = np.sum(grid)
-
-    return volumes
-
-
 # ==============================================================================
 # MAIN PUBLIC API
 # ==============================================================================
@@ -758,69 +600,6 @@ def _write_granulometry_csv(
             writer.writerow([i + 1, radii[i], int(deleted[i]), probability[i], cumulative[i]])
 
     return output
-
-
-def granulometry(
-    binary_image: np.ndarray, radii: np.ndarray, metric="euclidean", output_filename: Optional[str] = None
-) -> np.ndarray:
-    """
-    Main wrapper to compute granulometry via a distance transform.
-    Automatically supports 2D and 3D binary arrays.
-
-    Parameters
-    ----------
-    binary_image : np.ndarray
-        2D or 3D binary image (True/1 for phase of interest, False/0 for background).
-    radii : np.ndarray
-        1D array of opening radii to evaluate.
-    metric : str, optional
-        'euclidean' (default), 'taxicab' (L1 / octahedron SE) or 'chessboard'
-        (Linf / cube SE). The distance transform, the maximal-ball redundancy
-        test and the volume-counting test all use this metric, so the result is
-        consistent with a granulometry by opening with the matching
-        structuring element.
-    image_name : str, optional
-        Name of the input image (e.g. 'sample.tif'). When given, the results
-        are written to a CSV file `GRANULO-<metric>-<name>.csv` in the
-        current working directory, with columns: iteration, rayon, deleted
-        voxels/pixels, probability, cumulative probability.
-
-    Returns
-    -------
-    np.ndarray
-        Cumulative volume (pixel/voxel count) remaining for each radius.
-
-    Raises
-    ------
-    ValueError
-        If binary_image dimension is not 2 or 3.
-    """
-    metric_clean = metric.lower().strip()
-    if metric_clean == "manhattan":
-        metric_clean = "taxicab"
-    elif metric_clean == "chebyshev":
-        metric_clean = "chessboard"
-    if metric_clean not in ("euclidean", "taxicab", "chessboard"):
-        raise ValueError(f"Unknown metric '{metric}'. Valid: euclidean, taxicab, chessboard.")
-
-    radii_f32 = radii.astype(np.float32)
-    dt = distance_transform_numba(binary_image, metric=metric_clean).astype(np.float32)
-
-    if binary_image.ndim == 2:
-        y_c, x_c, r_c, r_sq_c = _extract_maximal_balls_2d(dt, metric_clean)
-        result = _fast_granulometry_2d(binary_image.shape, y_c, x_c, r_sq_c, r_c, radii_f32, metric_clean)
-
-    elif binary_image.ndim == 3:
-        z_c, y_c, x_c, r_c, r_sq_c = _extract_maximal_balls_3d(dt, metric_clean)
-        result = _fast_granulometry_3d(binary_image.shape, z_c, y_c, x_c, r_sq_c, r_c, radii_f32, metric_clean)
-
-    else:
-        raise ValueError(f"Unsupported image dimension: {binary_image.ndim}D. Only 2D and 3D are supported.")
-
-    if output_filename is not None:
-        _write_granulometry_csv(binary_image, radii, result, metric_clean, output_filename)
-
-    return result
 
 
 # ==============================================================================
@@ -1031,191 +810,145 @@ def _survival_kernel_cupy(shape, balls, cp):
     return w
 
 
-def _survival_volumes_cupy(shape, coords, radii, radii_to_eval, cp):
+def granulometry_by_opening(
+    image, output=None, selem="ball", maxit=-1, invert=False, normalize=True, border_value=1, return_img=False
+):
+    """Compute the granulometry by opening of a 3-D binary image
+    on CPU.
+
+    CPU (Numba) counterpart of :func:`granulo_by_opening_cupy`: it runs
+    the exact same algorithm but the erosions/dilations are the Numba
+    kernels of :mod:`pymiam.ops` instead of CuPy. The openings are applied
+    sequentially: the result of the opening at radius i-1 is the input of
+    the opening at radius i. Each voxel is thus attributed to the first
+    (smallest) radius that removes it, and the spectrum (deleted pixels per
+    radius) is guaranteed non-negative and monotone, since each step is an
+    anti-extensive opening of the previous result. Due to discretization
+    effect, this function does not give the same results as the distance
+    transform based approach.
+
+    Parameters:
+    -----------
+    image : np.ndarray
+        3-D binary input image (CPU).
+    output : str, optional
+        Path of the output CSV file.
+    selem : str
+        Type of structuring element ('ball', 'cube', 'oct').
+    maxit : int
+        Maximum number of iterations.
+    invert : bool
+        If True, invert the phases (0 and 1).
+    normalize : bool
+        If True, normalize by the deleted pixels, else by the
+        initial pixels.
+    border_value : int
+        Border value for the morphology (applied to the erosion; the
+        dilation always uses a background border, like the CuPy version).
+    return_img : bool
+        If True, also return the last opened image.
     """
-    Compute the volume remaining for each opening radius, on the GPU.
+    import csv
 
-    A voxel survives the opening at radius `rho` iff it belongs to some
-    maximal ball `(c_i, r_i)` with `r_i >= rho` and `dist(p, c_i) <= r_i`.
-    For each voxel the maximum of the radii of the balls containing it is
-    computed once (a "survival radius"), and the volume at radius `rho` is
-    the number of voxels whose survival radius is >= `rho`. This is exactly
-    the union-of-balls rasterization performed per radius by
-    `_fast_granulometry_2d` / `_fast_granulometry_3d`, in a single pass.
-
-    Since the survival radius only takes the value -1 (not covered) or one
-    of the (integer) ball radii, the volume at any `rho` is derived from a
-    histogram of the distinct radii, with one GPU pass per distinct radius.
-
-    The main work is a single fused kernel: one thread per voxel of each
-    ball's bounding box (work proportional to the balls' volume, not the
-    grid volume), so it stays fast both for few large balls and for many
-    small ones. `w` is an int32 array (radii are integers) updated with
-    `atomicMax`, which is exact. A vectorized per-ball fallback is used
-    when the total bounding-box work exceeds 2**31 - 1 threads.
-
-    Parameters
-    ----------
-    shape : tuple of int
-        Dimensions of the image.
-    coords : tuple of host int arrays
-        Ball centers, one array per dimension.
-    radii : host float64 array
-        Ball radii (integer values).
-    radii_to_eval : np.ndarray
-        Opening radii to evaluate.
-    cp : module
-        The cupy module.
-
-    Returns
-    -------
-    np.ndarray
-        Cumulative volume (pixel/voxel count) remaining for each radius.
-    """
-    ndim = len(shape)
-    n_balls = len(radii)
-
-    # Per-ball bounding boxes (clamped to the grid), host side. Dimensions
-    # that do not exist (2D images) get extent 1 at coordinate 0.
-    balls = []
-    total = 0
-    for k in range(n_balls):
-        b = {"bz": 1, "by": 1, "bx": 1, "z0": 0, "y0": 0, "x0": 0,
-             "cz": 0, "cy": 0, "cx": 0, "r": int(radii[k])}
-        for d, n in enumerate(shape):
-            c = int(coords[d][k])
-            r = b["r"]
-            lo, hi = max(0, c - r), min(n, c + r + 1)
-            if d == 0:
-                b["z0"], b["bz"], b["cz"] = lo, hi - lo, c
-            elif d == 1:
-                b["y0"], b["by"], b["cy"] = lo, hi - lo, c
-            else:
-                b["x0"], b["bx"], b["cx"] = lo, hi - lo, c
-        size = b["bz"] * b["by"] * b["bx"]
-        balls.append(b)
-        total += size
-
-    if n_balls == 0:
-        w = cp.full(shape, -1, dtype=cp.int32)
-    elif total <= 2**31 - 1:
-        w = _survival_kernel_cupy(shape, balls, cp)
+    # Inversion if needed (kept on the CPU as a uint8 NumPy array)
+    img = np.array(image, dtype=np.uint8)
+    if invert:
+        img = (img + 1) % 2
     else:
-        # Fallback: one vectorized pass per ball over the full grid.
-        w = cp.full(shape, -1.0, dtype=cp.float64)
-        axes = []
-        for k, n in enumerate(shape):
-            shp = [1] * ndim
-            shp[k] = n
-            axes.append(cp.arange(n, dtype=cp.float64).reshape(shp))
-        for k in range(n_balls):
-            r = radii[k]
-            d = axes[0] - coords[0][k]
-            d2 = d * d
-            for a, c in zip(axes[1:], coords[1:]):
-                d = a - c[k]
-                d2 = d2 + d * d
-            w = cp.maximum(w, cp.where(d2 <= r * r, r, -1.0))
+        img = img % 2
 
-    # Histogram over the distinct ball radii (w only takes these values, or -1).
-    uniq = np.unique(radii)
-    counts = np.array([int(cp.sum(w == r).get()) for r in uniq], dtype=np.int64)
-    order = np.argsort(uniq)
-    u = uniq[order]
-    c = counts[order]
-    total = int(c.sum())
-    tail = np.cumsum(c[::-1])[::-1]  # tail[j] = voxels with survival radius >= u[j]
+    nini = float(img.sum())
+    npix = nini
+    vol = []
+    diameters = []
+    i = 0
+    im_dims = img.shape
 
-    volumes = np.zeros(len(radii_to_eval), dtype=np.int64)
-    for i, rho in enumerate(radii_to_eval):
-        rho = float(rho)
-        if rho <= 0:
-            volumes[i] = total
-            continue
-        if uniq.size == 0:
-            continue
-        if rho > u[-1]:
-            continue
-        if rho <= u[0]:
-            volumes[i] = total
-            continue
-        j = int(np.searchsorted(u, int(np.ceil(rho)), side="left"))
-        volumes[i] = int(tail[j])
-    return volumes
+    if maxit < 0:
+        maxit = max(im_dims) // 2
 
+    # Selection of the structuring element (generated on the CPU)
+    se_func = {
+        "ball": skmorph.ball,
+        "cube": skmorph.cube,
+        "oct": skmorph.octahedron,
+    }.get(selem, skmorph.ball)
 
-def granulometry_cupy(
-    binary_image: np.ndarray, radii: np.ndarray, metric: str = "euclidean", output_filename: Optional[str] = None
-) -> np.ndarray:
-    """
-    GPU (CuPy) version of `granulometry`: granulometry via a
-    distance transform, for 2D and 3D binary arrays.
+    print(f"Total pixels: {nini} - Dimensions: {im_dims}")
 
-    The distance transform is computed with
-    `cupyx.scipy.ndimage.distance_transform_edt` (exact Euclidean); the
-    maximal balls are extracted on the GPU and the per-radius volumes come
-    from a single "survival radius" pass over the volume (a voxel survives
-    the opening at radius `rho` iff it belongs to a maximal ball of radius
-    at least `rho`). For the euclidean metric the result is identical to
-    the CPU `granulometry`.
+    # Preparation of the CSV file
+    writer = None
+    outputfile = None
+    if output:
+        if not output.endswith(".csv"):
+            output = os.path.splitext(output)[0] + ".csv"
+        outputfile = open(output, "w", newline="")
+        writer = csv.writer(outputfile, dialect="excel")
+        writer.writerow(["Granulometry by opening (Numba)"])
+        writer.writerow(["Diameter", "pixel area", "probability", "cumulative"])
 
-    Parameters
-    ----------
-    binary_image : np.ndarray
-        2D or 3D binary image (True/1 for phase of interest, False/0 for background).
-    radii : np.ndarray
-        1D array of opening radii to evaluate.
-    metric : str, optional
-        Only 'euclidean' is supported, as this is what
-        `cupyx.scipy.ndimage` provides. Use the CPU `granulometry` for
-        'taxicab' or 'chessboard'.
-    output_filename : str, optional
-        Name of the input image (e.g. 'sample.tif'). When given, the results
-        are written to a CSV file `GRANULO-<metric>-<name>.csv` in the
-        current working directory, with columns: iteration, rayon, deleted
-        voxels/pixels, probability, cumulative probability.
+    def binary_opening(x, structure, iterations, border_value):
+        # Numba erosion/dilation from pymiam.ops, with the same border
+        # convention as the CuPy version: the erosion sees the border as
+        # ``border_value`` (default 1, so the boundary is preserved) while
+        # the dilation always sees a background border (0).
+        for _ in range(iterations):
+            x = erosion(x, footprint=structure, mode="constant", cval=border_value)
+        for _ in range(iterations):
+            x = dilation(x, footprint=structure, mode="constant", cval=0)
+        return x
 
-    Returns
-    -------
-    np.ndarray
-        Cumulative volume (pixel/voxel count) remaining for each radius.
+    # Morphological loop on CPU
+    while npix > 0 and i < maxit:
+        i += 1
+        print(f"Iteration {i:3d}: ", end="")
 
-    Raises
-    ------
-    ValueError
-        If binary_image dimension is not 2 or 3, or if metric is not
-        'euclidean'.
-    ImportError
-        If cupy is not installed (`pip install pymiam[gpu]`).
-    """
-    metric_clean = metric.lower().strip()
-    if metric_clean == "manhattan":
-        metric_clean = "taxicab"
-    elif metric_clean == "chebyshev":
-        metric_clean = "chessboard"
-    if metric_clean != "euclidean":
-        raise ValueError(
-            f"granulometry_cupy supports the 'euclidean' metric only (got '{metric}'); "
-            "use granulometry (CPU) for 'taxicab' or 'chessboard'."
-        )
-    if binary_image.ndim not in (2, 3):
-        raise ValueError(f"Unsupported image dimension: {binary_image.ndim}D. Only 2D and 3D are supported.")
+        # Generation of the structuring element
+        se = se_func(i) if selem == "ball" else se_func(1 if selem == "oct" else 3)
 
-    cp, _, _ = _import_cupy()
-    from cupyx.scipy.ndimage import distance_transform_edt
+        # Morphological opening
+        if selem == "ball":
+            opened = binary_opening(img, structure=se, iterations=1, border_value=border_value)
+        else:
+            opened = binary_opening(img, structure=se, iterations=i, border_value=border_value)
 
-    # cupyx EDT requires a cupy array: a numpy input breaks inside cupy.pad
-    # with this cupy version.
-    dt = distance_transform_edt(cp.asarray(binary_image))
+        npixtemp = float(opened.sum())
+        deleted = npix - npixtemp
+        vol.append(deleted)
+        diameters.append(2 * i)
 
-    coords, ball_radii = _maximal_balls_cupy(dt, cp)
-    coords, ball_radii = _redundant_balls_cupy(coords, ball_radii, cp)
-    result = _survival_volumes_cupy(binary_image.shape, coords, ball_radii, np.asarray(radii), cp)
+        print(f"{deleted:10.0f} pixels deleted, {npixtemp:10.0f} left")
+        npix = npixtemp
 
-    if output_filename is not None:
-        _write_granulometry_csv(binary_image, radii, result, metric_clean, output_filename)
+        # Sequential openings: the next opening is applied to the previous
+        # result, so already-deleted voxels stay attributed to this radius
+        # and the spectrum is guaranteed non-negative.
+        img = opened
 
-    return result
+    # Statistics
+    vol = np.array(vol)
+    diameters = np.array(diameters)
+
+    if len(vol) == 0 or vol.sum() == 0:
+        print("No pixel was deleted. Check your thresholds or your image size.")
+        return [], []
+
+    prob = vol / vol.sum() if normalize else vol / nini
+    avg = np.average(diameters, weights=prob)
+    stdev = np.sqrt(np.average((diameters - avg) ** 2, weights=prob))
+
+    # Final write
+    if writer:
+        for idx, size in enumerate(diameters):
+            writer.writerow([size, vol[idx], prob[idx], prob[: idx + 1].sum()])
+        writer.writerow(["AVG:", avg])
+        writer.writerow(["STDEV:", stdev])
+        outputfile.close()
+
+    if return_img:
+        return vol, prob, img
+    else:
+        return vol, prob
 
 
 def granulo_by_opening_cupy(
@@ -1252,7 +985,7 @@ def granulo_by_opening_cupy(
     """
     import csv
 
-    cp, binary_erosion, binary_dilation = _import_cupy()
+    cp, binary_erosion, binary_dilation, _ = _import_cupy()
 
     # Initial transfer to the GPU and inversion if needed
     img_gpu = cp.array(image, dtype=cp.uint8)
@@ -1613,9 +1346,7 @@ def extract_percolating_pixels(im, face="x", connectivity="cityblock"):
     if face not in ("x", "y", "z"):
         raise ValueError(f"face must be 'x', 'y', or 'z' (got {face!r})")
     if connectivity not in ("cityblock", "chessboard"):
-        raise ValueError(
-            f"connectivity must be 'cityblock' or 'chessboard' (got {connectivity!r})"
-        )
+        raise ValueError(f"connectivity must be 'cityblock' or 'chessboard' (got {connectivity!r})")
 
     im = np.asanyarray(im)
     if im.ndim != 3:
@@ -1628,9 +1359,12 @@ def extract_percolating_pixels(im, face="x", connectivity="cityblock"):
     # for the single-pass union-find labeling.
     if connectivity == "cityblock":
         all_offs = [
-            (-1, 0, 0), (1, 0, 0),
-            (0, -1, 0), (0, 1, 0),
-            (0, 0, -1), (0, 0, 1),
+            (-1, 0, 0),
+            (1, 0, 0),
+            (0, -1, 0),
+            (0, 1, 0),
+            (0, 0, -1),
+            (0, 0, 1),
         ]
     else:
         all_offs = [
@@ -1642,10 +1376,7 @@ def extract_percolating_pixels(im, face="x", connectivity="cityblock"):
         ]
 
     # Keep only the past neighbors (negative flat offset in C order)
-    past = [
-        (dz, dy, dx) for dz, dy, dx in all_offs
-        if dz * ny * nx + dy * nx + dx < 0
-    ]
+    past = [(dz, dy, dx) for dz, dy, dx in all_offs if dz * ny * nx + dy * nx + dx < 0]
     offsets = np.array(past, dtype=np.int32)
     n_off = offsets.shape[0]
 
@@ -1712,20 +1443,16 @@ def extract_percolating_pixels_cupy(im, face="x", connectivity="cityblock"):
     if face not in ("x", "y", "z"):
         raise ValueError(f"face must be 'x', 'y', or 'z' (got {face!r})")
     if connectivity not in ("cityblock", "chessboard"):
-        raise ValueError(
-            f"connectivity must be 'cityblock' or 'chessboard' (got {connectivity!r})"
-        )
+        raise ValueError(f"connectivity must be 'cityblock' or 'chessboard' (got {connectivity!r})")
 
-    cp, _, _ = _import_cupy()
+    cp, _, _, _ = _import_cupy()
     from cupyx.scipy.ndimage import binary_fill_holes, generate_binary_structure
 
     im = cp.asanyarray(im)
     if im.ndim != 3:
         raise ValueError(f"Input must be 3-D (got {im.ndim} dimension(s))")
 
-    structure = generate_binary_structure(
-        im.ndim, 1 if connectivity == "cityblock" else im.ndim
-    )
+    structure = generate_binary_structure(im.ndim, 1 if connectivity == "cityblock" else im.ndim)
 
     # Pad with solid (1) so that only pores explicitly seeded on a face
     # can survive the hole-filling passes.
@@ -1758,11 +1485,146 @@ def extract_percolating_pixels_cupy(im, face="x", connectivity="cityblock"):
     return temp[1:-1, 1:-1, 1:-1]
 
 
-def pslices(array, direction):
-    """Compute frcation of non zero voxel in slices in given direction (either 0,1 or 2)"""
+def granulometry_dt_cupy(
+    image, output=None, maxit=-1, invert=False, normalize=True, border_value=1, return_img=False
+):
+    """Granulometry by distance transform (local thickness) on GPU (CuPy).
 
-    ax = [0, 1, 2]
-    ax.remove(direction)
-    surf = np.prod([array.shape[i] for i in ax])
+    Single function merging the local-thickness computation and the
+    granulometry curve, with the same input parameters and return convention
+    as ``granulometry_by_opening`` / ``granulo_by_opening_cupy`` (except
+    ``selem``, which does not apply to a Euclidean distance-transform
+    definition).
 
-    return array.sum(tuple(ax)) / surf
+    Definition
+    ----------
+    A pixel survives the opening of radius ``r`` iff it lies in a disk
+    (2-D) / sphere (3-D) of radius ``>= r`` inscribed in the foreground; its
+    local thickness ``LT(p) = max{ r : p in opening_r }`` where
+    ``opening_r = dilation by a disk/sphere of radius r of { DT >= r }``.
+    The openings are nested, so processing radii in descending order and
+    assigning ``r`` to the pixels not labelled yet gives the maximum directly.
+
+    A pixel with ``LT = L`` is deleted at radius ``L + 1``, hence the
+    spectrum ``vol[k] = #{ LT == k }`` (pixels deleted at radius ``k + 1``).
+
+    Parameters:
+    -----------
+    image : np.ndarray or cp.ndarray
+        2-D or 3-D binary input image (nonzero = foreground).
+    output : str, optional
+        Path of the output CSV file.
+    maxit : int
+        Maximum radius (number of iterations). If < 0, uses ``floor(max(DT)) + 1``.
+    invert : bool
+        If True, invert the phases (0 and 1).
+    normalize : bool
+        If True, normalize by the deleted pixels, else by the initial pixels.
+    border_value : int
+        Border value for the morphology: 1 (default) treats the image border
+        as transparent (lenient, as in scipy's EDT); 0 treats it as background
+        (objects touching the border are eroded on that side too).
+    return_img : bool
+        If True, also return the local-thickness map.
+    """
+    import csv
+    import math
+
+    cp, _, _, _ = _import_cupy()
+    from cupyx.scipy import ndimage as cndi
+
+    # Initial transfer to the GPU and inversion if needed
+    img_gpu = cp.array(image, dtype=cp.uint8)
+    if invert:
+        img_gpu = (img_gpu + 1) % 2
+    else:
+        img_gpu = img_gpu % 2
+
+    if img_gpu.ndim not in (2, 3):
+        raise ValueError(
+            "granulometry_dt_cupy expects a 2-D or 3-D image, got ndim=%d"
+            % img_gpu.ndim
+        )
+
+    fg = img_gpu.astype(cp.bool_)
+    nini = float(img_gpu.sum())
+    im_dims = img_gpu.shape
+
+    print("Total pixels: %s - Dimensions: %s" % (nini, im_dims))
+
+    if nini == 0:
+        print("No pixel was deleted. Check your thresholds or your image size.")
+        return [], []
+
+    # border_value -> distance-transform border convention
+    border_is_background = (border_value == 0)
+    if border_is_background:
+        work = cp.pad(fg, 1, mode="constant", constant_values=0)
+    else:
+        work = fg
+
+    # distance of each foreground pixel to the nearest background pixel
+    dt = cndi.distance_transform_edt(work).astype(cp.float32)
+    r_max = int(math.floor(float(dt.max())))  # host sync, once
+
+    # A pixel with LT = L is deleted at radius L + 1, so the largest deletion
+    # radius is r_max + 1; the auto maxit must reach it (like the sequential
+    # opening, where a disk of radius R pops at radius R + 1).
+    if maxit < 0:
+        maxit = r_max + 1
+    n_r = min(r_max, maxit)
+    if n_r < 1:
+        print("No pixel was deleted. Check your thresholds or your image size.")
+        return [], []
+
+    # ---- local thickness (largest inscribed-disk radius per pixel) -------
+    radii = cp.sort(cp.arange(1, n_r + 1, dtype=cp.float32))[::-1]  # descending
+    radii_host = radii.get().tolist()
+
+    lt = cp.zeros(work.shape, dtype=cp.float32)
+    for r in radii_host:
+        # erosion of the foreground by a disk of radius r
+        centers = dt >= r
+        # distance of each pixel to the nearest center
+        d_to_centers = cndi.distance_transform_edt(~centers)
+        # opening_r = dilation of the centers by a disk of radius r
+        opened = (d_to_centers <= r) & work
+        # Descending radii: the first radius that reaches a pixel is the maximum.
+        newly = opened & (lt == 0)
+        lt = cp.where(newly, cp.float32(r), lt)
+
+    if border_is_background:
+        lt = lt[tuple(slice(1, -1) for _ in range(lt.ndim))]
+
+    # ---- spectrum: pixels deleted at each radius --------------------------
+    # vol[k] = #{ LT == k } (a pixel with LT = k is deleted at radius k + 1).
+    lt_vals = lt[fg]
+    hist = cp.bincount(lt_vals.astype(cp.int32), minlength=maxit)
+    vol = np.asarray(hist[:maxit].get(), dtype=np.float64)
+    diameters = 2 * np.arange(1, maxit + 1, dtype=np.float64)
+
+    if vol.sum() == 0:
+        print("No pixel was deleted. Check your thresholds or your image size.")
+        return [], []
+
+    prob = vol / vol.sum() if normalize else vol / nini
+    avg = np.average(diameters, weights=prob)
+    stdev = np.sqrt(np.average((diameters - avg) ** 2, weights=prob))
+
+    # ---- CSV output -------------------------------------------------------
+    if output:
+        if not output.endswith(".csv"):
+            output = os.path.splitext(output)[0] + ".csv"
+        with open(output, "w", newline="") as outputfile:
+            writer = csv.writer(outputfile, dialect="excel")
+            writer.writerow(["Granulometry by distance transform (CuPy)"])
+            writer.writerow(["Diameter", "pixel area", "probability", "cumulative"])
+            for idx, size in enumerate(diameters):
+                writer.writerow([size, vol[idx], prob[idx], prob[: idx + 1].sum()])
+            writer.writerow(["AVG:", avg])
+            writer.writerow(["STDEV:", stdev])
+
+    if return_img:
+        return vol, prob, lt
+    else:
+        return vol, prob

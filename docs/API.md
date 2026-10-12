@@ -13,7 +13,7 @@ and interpret the results. It is not a porting or debugging log.
 
 | module | purpose |
 |---|---|
-| `pymiam.analysis` | granulometry (distance-transform and opening based), distance transform, percolation, porosity-in-slices |
+| `pymiam.analysis` | granulometry (opening based and distance-transform based), distance transform, percolation, porosity |
 | `pymiam.ops` | low-level morphological primitives (dilation, erosion, opening, closing, reconstruction, labeling, Gaussian) |
 | `pymiam.filters` | higher-level filters built on `ops` (holes, regional extrema, sharpening, anisotropic diffusion, …) |
 | `pymiam.local_orientations` | local orientation / anisotropy vector fields + CLI |
@@ -28,8 +28,9 @@ Many functions come in a pair: a default **CPU** implementation
 `cupy` dependency (`pip install pymiam[gpu]`) and raise `ImportError`
 if it is missing. Where they exist the CPU and GPU paths are intended
 to return the **same result** (see [Behaviour notes](#behaviour-notes));
-the GPU variant is a speed path, not a different algorithm, except for
-`granulo_by_opening_cupy` (see below).
+the GPU variant is a speed path, not a different algorithm. The single
+exception is `granulometry_dt_cupy`, which is GPU-only and a different
+(distance-transform / local-thickness) definition altogether (see below).
 
 ### Optional dependencies
 
@@ -43,48 +44,34 @@ on import).
 
 ## `pymiam.analysis`
 
-### `granulometry`
+### `granulometry_by_opening`
 
 ```python
-granulometry(binary_image, radii, metric="euclidean", output_filename=None) -> np.ndarray
+granulometry_by_opening(image, output=None, selem="ball", maxit=-1,
+                        invert=False, normalize=True, border_value=1,
+                        return_img=False) -> (vol, prob)
 ```
 
-Granulometry of a 2-D or 3-D binary image by **distance transform**:
-for each radius in `radii` it returns the cumulative number of
-foreground voxels still present after an opening with a ball of that
-radius.
+Granulometry of a 3-D binary image by **sequential opening**, on CPU
+(Numba kernels of `pymiam.ops`). CPU counterpart of
+`granulo_by_opening_cupy`: the exact same algorithm, with Numba
+erosions/dilations instead of CuPy. Openings are applied sequentially:
+the result of the opening at radius `i-1` is the input of the opening
+at radius `i`, so each voxel is attributed to the first (smallest)
+radius that removes it. The spectrum (deleted voxels per radius) is
+therefore guaranteed non-negative and monotone.
 
-- `binary_image` — 2-D/3-D array, `True`/1 = phase of interest.
-- `radii` — 1-D array of opening radii to evaluate.
-- `metric` — `'euclidean'` (default), `'taxicab'` (L1, octahedron
-  structuring element) or `'chessboard'` (L∞, cube). The distance
-  transform, the maximal-ball extraction and the volume counting all
-  use this metric, so the result is consistent with an opening by the
-  matching structuring element.
-- `output_filename` — optional; when given, a CSV
-  `GRANULO-<metric>-<name>.csv` is written (iteration, rayon, deleted
-  voxels, probability, cumulative probability).
+- `image` — 3-D binary image (CPU array).
+- `selem` — structuring element: `'ball'` (default), `'cube'`, `'oct'`.
+- `maxit` — maximum number of iterations; `-1` (default) runs until the
+  image is empty or `max(dims)//2`.
+- `invert` — invert the phases first.
+- `normalize` — if `True`, `prob` is normalised by the total deleted
+  volume; otherwise by the initial volume.
+- `return_img` — if `True`, also returns the last opened image.
 
-Returns the cumulative remaining volume for each radius.
-
-### `granulometry_cupy`
-
-```python
-granulometry_cupy(binary_image, radii, metric="euclidean", output_filename=None) -> np.ndarray
-```
-
-GPU (CuPy) version of `granulometry`. The distance transform is
-computed with `cupyx.scipy.ndimage.distance_transform_edt` and the
-per-radius volumes come from a single "survival radius" pass over the
-volume (a voxel survives the opening at radius `rho` iff it belongs to
-a maximal ball of radius at least `rho`).
-
-- Only `metric="euclidean"` is supported (that is what `cupyx.scipy`
-  provides). Use the CPU `granulometry` for `'taxicab'` or
-  `'chessboard'`.
-- For the Euclidean metric the result is **identical** to the CPU
-  `granulometry` (see [Behaviour notes](#behaviour-notes)).
-- Raises `ImportError` if `cupy` is not installed.
+Returns `(vol, prob)`: `vol` is the **deleted** volume per radius (not
+cumulative remaining), `prob` the corresponding probability.
 
 ### `granulo_by_opening_cupy`
 
@@ -113,19 +100,61 @@ step is an anti-extensive opening of the previous result.
 Returns `(vol, prob)`: `vol` is the **deleted** volume per radius (not
 cumulative remaining), `prob` the corresponding probability.
 
-> **This function does not give the same results as `granulometry` /
-> `granulometry_cupy`.** It implements the classic *granulometry by
-> opening* definition, whereas the other two use the
-> distance-transform (maximal-balls / inscribed-balls) definition. For
-> general sets the opening is a subset of the inscribed balls, and in
-> the discrete (voxelised) case the lattice discretisation produces a
+> **This function does not give the same results as
+> `granulometry_dt_cupy`.** It implements the classic *granulometry by
+> opening* definition, whereas `granulometry_dt_cupy` uses the
+> distance-transform (inscribed-balls / local-thickness) definition.
+> For general sets the opening is a subset of the inscribed balls, and
+> in the discrete (voxelised) case the lattice discretisation produces a
 > systematic difference (a progressive "shoulder erosion") that is not
 > present in the distance-transform approach. They coincide only for
 > ideal shapes (spheres for the Euclidean ball, cubes for the chessboard
 > structuring element, octahedra for the octahedron). Use
-> `granulometry`/`granulometry_cupy` when you want the size reference
-> faithful to the continuous limit; use `granulo_by_opening_cupy` when
-> you specifically want the sequential-opening spectrum.
+> `granulometry_dt_cupy` when you want the size reference faithful to
+> the continuous limit; use `granulo_by_opening_cupy` when you
+> specifically want the sequential-opening spectrum.
+
+### `granulometry_dt_cupy`
+
+```python
+granulometry_dt_cupy(image, output=None, maxit=-1, invert=False,
+                     normalize=True, border_value=1, return_img=False)
+    -> (vol, prob)
+```
+
+Granulometry of a 2-D or 3-D binary image by **distance transform**
+(local thickness), on GPU (CuPy). A voxel survives the opening at
+radius `r` iff it lies in a disk (2-D) / sphere (3-D) of radius `>= r`
+inscribed in the foreground; its local thickness is the largest such
+radius. The spectrum is derived from the local-thickness map: a voxel
+with local thickness `L` is deleted at radius `L + 1`, so `vol[k]` is
+the number of voxels deleted at radius `k + 1`.
+
+- `image` — 2-D or 3-D binary image (CPU or GPU array).
+- `maxit` — maximum radius (number of iterations); `-1` (default) uses
+  `floor(max(DT)) + 1`.
+- `invert` — invert the phases first.
+- `normalize` — if `True`, `prob` is normalised by the total deleted
+  volume; otherwise by the initial volume.
+- `border_value` — `1` (default) treats the image border as
+  transparent (lenient, as in `scipy`'s EDT); `0` treats it as
+  background (objects touching the border are eroded on that side too).
+- `return_img` — if `True`, also returns the local-thickness map (GPU
+  array).
+
+Returns `(vol, prob)`: `vol` is the **deleted** volume per radius (not
+cumulative remaining), `prob` the corresponding probability. Unlike the
+two opening-based functions there is no `selem` parameter: the inscribed
+shape is always the Euclidean disk/sphere. Raises `ImportError` if
+`cupy` is not installed.
+
+> **Performance note (vs the opening-based functions).** The cost is
+> `O(r_max)` Euclidean distance transforms (each `O(N)`), whereas the
+> opening-based functions do `O(r_max)` erosions/dilations with a
+> structuring element of radius up to `r_max` (`O(N·r_max³)` in 3-D).
+> In 3-D the distance-transform version is therefore much faster
+> (measured ~47× on a 128³ image); in 2-D the overhead of many small
+> distance transforms makes the opening-based version the faster one.
 
 ### `distance_transform_numba`
 
@@ -137,7 +166,7 @@ Numba distance transform, for the `euclidean`, `taxicab` and
 `chessboard` metrics. Convention (as `scipy`): the distance of each
 **foreground** (True/1) voxel to the nearest **background** (False/0)
 voxel, and 0 on the background. This is the distance map used by
-`granulometry`.
+`granulometry_dt_cupy`.
 
 ### `extract_percolating_pixels`
 
@@ -175,14 +204,13 @@ bit-identical to the CPU version.
 > high porosity. Prefer the Numba version for pure speed; use the CuPy
 > version to keep a GPU pipeline on-device.
 
-### `pREV`, `pslices`
+### `pREV`
 
 ```python
 pREV(array, n=1, nstep=10)          # porosity in volumes of increasing sizes at n random locations
-pslices(array, direction)           # fraction of non-zero voxels in slices along direction 0/1/2
 ```
 
-Porosity sampling helpers (see source for the full parameter meaning).
+Porosity sampling helper (see source for the full parameter meaning).
 
 ---
 
@@ -529,20 +557,22 @@ imported if those are missing.
 
 A few facts that are needed to use and compare the functions correctly.
 
-- **`granulometry` vs `granulo_by_opening_cupy`.** The two
-  distance-transform functions (`granulometry` CPU, `granulometry_cupy`
-  GPU) implement granulometry by **inscribed balls** and agree with
-  each other (Euclidean). `granulo_by_opening_cupy` implements
-  granulometry by **sequential opening** and gives **different**
-  values — see the note on that function above. They coincide only for
-  ideal shapes (spheres / cubes / octahedra).
+- **Opening-based vs distance-transform-based.**
+  `granulometry_by_opening` (CPU) and `granulo_by_opening_cupy` (GPU)
+  implement granulometry by **sequential opening** and agree with each
+  other. `granulometry_dt_cupy` (GPU) implements granulometry by
+  **inscribed balls / local thickness** (distance transform) and gives
+  **different** values — see the note on `granulo_by_opening_cupy`
+  above. They coincide only for ideal shapes (spheres / cubes /
+  octahedra).
 
 - **CPU vs GPU parity.** Where a `_cupy` variant exists it is the same
   algorithm on GPU (a speed path, not a different method), and is
-  intended to return the same result as its CPU counterpart. For
-  `granulometry` / `granulometry_cupy` the Euclidean results are
-  identical. The single exception is `granulo_by_opening_cupy`, which
-  is a different definition altogether (see above).
+  intended to return the same result as its CPU counterpart: this holds
+  for `granulometry_by_opening` / `granulo_by_opening_cupy` and for
+  `extract_percolating_pixels` / `extract_percolating_pixels_cupy`.
+  `granulometry_dt_cupy` is GPU-only and is a different definition
+  altogether (see above).
 
 - **`float32` vs `float64`.** `gaussian_filter` and
   `local_orientation_field` compute in `float64` and store in the
