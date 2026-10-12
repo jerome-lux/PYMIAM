@@ -18,26 +18,26 @@ and interpret the results. It is not a porting or debugging log.
 | `pymiam.filters` | higher-level filters built on `ops` (holes, regional extrema, sharpening, anisotropic diffusion, …) |
 | `pymiam.local_orientations` | local orientation / anisotropy vector fields + CLI |
 | `pymiam.io` | unified VTK / HDF5 / NumPy read-write, raw binary, run-metadata sidecar |
-| `pymiam.vizu` | optional interactive visualisation (VTK / Mayavi / pyvista) |
+| `pymiam.vizu` | optional interactive visualisation (VTK / pyvista) |
 
 ### CPU vs GPU variants
 
 Many functions come in a pair: a default **CPU** implementation
-(Numba kernels, falling back to `scipy` where noted) and an explicit
-**`_cupy`** GPU implementation. The GPU variants require the optional
-`cupy` dependency (`pip install pymiam[gpu]`) and raise `ImportError`
-if it is missing. Where they exist the CPU and GPU paths are intended
-to return the **same result** (see [Behaviour notes](#behaviour-notes));
-the GPU variant is a speed path, not a different algorithm. This holds
-for `granulometry_dt_numba` / `granulometry_dt_cupy` as well, although
-they implement a *different* definition (distance-transform / local
-thickness) from the opening-based `granulometry_by_opening` /
-`granulo_by_opening_cupy` pair (see below).
+(Numba kernels) and an explicit **`_cupy`** GPU implementation. The GPU
+variants require the optional `cupy` dependency (`pip install
+pymiam[gpu]`) and raise `ImportError` if it is missing. Where they
+exist the CPU and GPU paths are intended to return the **same result**
+(see [Behaviour notes](#behaviour-notes)); the GPU variant is a speed
+path, not a different algorithm. This holds for `granulometry_dt_numba`
+/ `granulometry_dt_cupy` as well, although they implement a *different*
+definition (distance-transform / local thickness) from the
+opening-based `granulometry_by_opening` / `granulo_by_opening_cupy`
+pair (see below).
 
 ### Optional dependencies
 
-The core (`io`, `ops`, `filters`, `analysis`) imports without `cupy`,
-`vtk`, `mayavi`, `h5py` or `SimpleITK`. Optional backends are imported
+The core (`io`, `ops`, `filters`, `analysis`) requires `numba` (a core
+dependency). Optional backends (`cupy`, `vtk`) are imported
 inside the functions that use them, so a missing optional dependency
 only disables the functions that need it (a `RuntimeWarning` is emitted
 on import).
@@ -261,9 +261,7 @@ Porosity sampling helper (see source for the full parameter meaning).
 
 ## `pymiam.ops`
 
-Low-level morphological primitives. The Numba kernels are used when
-available; `dilation`/`erosion`/`gaussian_filter` fall back to
-`scipy.ndimage` where noted.
+Low-level morphological primitives, implemented with Numba kernels.
 
 ### `dilation` / `erosion`
 

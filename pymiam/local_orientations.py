@@ -1580,15 +1580,10 @@ def run(options):
         print("  metadata : --nometa, no sidecar written")
 
     if options.view:
-        from mayavi import mlab
+        from pymiam.vizu import view_vector_field
 
-        mlab.figure(bgcolor=(1, 1, 1), size=(600, 600))
-        vec = mlab.pipeline.vector_scatter(x, y, z)
-        vectors = mlab.pipeline.glyph(vec, mode="2ddash", scale_mode="vector", scale_factor=5, line_width=2)
-        vectors.glyph.color_mode = "color_by_vector"
-
-        mlab.outline(color=(0, 0, 0))
-        mlab.show()
+        view_vector_field(x, y, z, coloring="direction",
+                          orientation_legend=True, interactive=True)
 
 
 def main(argv=None):

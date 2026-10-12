@@ -34,8 +34,6 @@ import scipy.ndimage as nd
 
 from pymiam import filters
 
-pytest.importorskip("numba")
-
 _RNG = np.random.default_rng(7)
 
 

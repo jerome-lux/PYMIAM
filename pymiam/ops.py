@@ -15,23 +15,13 @@ throughout the package:
       counterparts moved out of ``pymiam.filters`` and now built on top of
       the Numba ``dilation``/``erosion`` kernels above.
 
-``numba`` is an optional dependency (like in ``pymiam.filters``): if it is
-not available, every function transparently falls back to the equivalent
-``scipy.ndimage`` routine, so ``import pymiam`` keeps working.
+``numba`` is a required dependency of pymiam.
 """
 
 import numpy as np
 import scipy.ndimage as nd
 
-# numba is an optional dependency: imported under a guard so that the rest
-# of the package (and `import pymiam`) keeps working without it.
-try:
-    from numba import njit, prange
-    _HAS_NUMBA = True
-except ImportError:  # pragma: no cover - depends on the environment
-    njit = None
-    prange = None
-    _HAS_NUMBA = False
+from numba import njit, prange
 
 
 # ---------------------------------------------------------------------------
@@ -326,8 +316,8 @@ def dilation(input, footprint=None, mode="reflect", cval=0.0, output=None, origi
       * ``cval``  : value used in ``'constant'`` mode, default ``0.0``.
       * ``origin``: neighborhood placement offset, default ``0``.
 
-    Works for binary and grayscale images, in 2-D and 3-D. Numba-accelerated
-    when available, otherwise falls back to ``scipy.ndimage.grey_dilation``.
+    Works for binary and grayscale images, in 2-D and 3-D.
+    Numba-accelerated.
     """
     input = np.asarray(input)
     ndim = input.ndim
@@ -345,13 +335,6 @@ def dilation(input, footprint=None, mode="reflect", cval=0.0, output=None, origi
     else:
         cval = input.dtype.type(cval)
         init = input.dtype.type(np.iinfo(input.dtype).min)
-
-    if not _HAS_NUMBA:
-        result = nd.grey_dilation(input, footprint=footprint, mode=mode, cval=cval)
-        if output is not None:
-            np.copyto(output, result)
-            return output
-        return result
 
     if ndim == 3:
         result = _dilation3d(input, footprint, mode_c, cval, org, init)
@@ -375,8 +358,8 @@ def erosion(input, footprint=None, mode="reflect", cval=0.0, output=None, origin
       * ``cval``  : value used in ``'constant'`` mode, default ``0.0``.
       * ``origin``: neighborhood placement offset, default ``0``.
 
-    Works for binary and grayscale images, in 2-D and 3-D. Numba-accelerated
-    when available, otherwise falls back to ``scipy.ndimage.grey_erosion``.
+    Works for binary and grayscale images, in 2-D and 3-D.
+    Numba-accelerated.
     """
     input = np.asarray(input)
     ndim = input.ndim
@@ -394,13 +377,6 @@ def erosion(input, footprint=None, mode="reflect", cval=0.0, output=None, origin
     else:
         cval = input.dtype.type(cval)
         init = input.dtype.type(np.iinfo(input.dtype).max)
-
-    if not _HAS_NUMBA:
-        result = nd.grey_erosion(input, footprint=footprint, mode=mode, cval=cval)
-        if output is not None:
-            np.copyto(output, result)
-            return output
-        return result
 
     if ndim == 3:
         result = _erosion3d(input, footprint, mode_c, cval, org, init)
@@ -432,8 +408,7 @@ def opening(input, footprint=None, output=None, mode="reflect", cval=0.0):
     ``opening(input)`` is ``dilation(erosion(input))`` with the same
     ``footprint``, ``mode`` and ``cval`` -- the same composition scipy
     performs internally. Works for binary and grayscale images, in 2-D and
-    3-D. Numba-accelerated via :func:`erosion` / :func:`dilation` when
-    available, otherwise falls back to ``scipy.ndimage``.
+    3-D. Numba-accelerated via :func:`erosion` / :func:`dilation`.
     """
     input = np.asarray(input)
     ndim = input.ndim
@@ -466,8 +441,7 @@ def closing(input, footprint=None, output=None, mode="reflect", cval=0.0):
     ``closing(input)`` is ``erosion(dilation(input))`` with the same
     ``footprint``, ``mode`` and ``cval`` -- the same composition scipy
     performs internally. Works for binary and grayscale images, in 2-D and
-    3-D. Numba-accelerated via :func:`dilation` / :func:`erosion` when
-    available, otherwise falls back to ``scipy.ndimage``.
+    3-D. Numba-accelerated via :func:`dilation` / :func:`erosion`.
     """
     input = np.asarray(input)
     ndim = input.ndim
@@ -741,8 +715,6 @@ def label(input, structure=None):
     if not np.all(structure == structure[tuple(slice(None, None, -1)
                                                 for _ in range(input.ndim))]):
         raise ValueError("structure must be symmetric")
-    if not _HAS_NUMBA:
-        return nd.label(input, structure=structure)
     return _label_impl(input, structure)
 
 

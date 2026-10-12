@@ -3,27 +3,23 @@
 from setuptools import setup
 
 setup(
-    name='pymiam',
-    version='1.0',
-    author='Jerome Lux',
-    description='Python Module for Image Analysis and Manipulation',
-    author_email='jerome.lux@univ-lr.fr',
-    packages=['pymiam'],
-    python_requires='>=3.9',
+    name="pymiam",
+    version="1.0",
+    author="Jerome Lux",
+    description="Python Module for Image Analysis and Manipulation",
+    author_email="jerome.lux@univ-lr.fr",
+    packages=["pymiam"],
+    python_requires=">=3.9",
     install_requires=[
-        'numpy',
-        'scipy',
-        'scikit-image',
-        'h5py',
+        "numpy",
+        "scipy",
+        "scikit-image",
+        "h5py",
+        "numba>=0.61",
     ],
     extras_require={
-        # numba compiles the ray-marching kernels. Required by
-        # TODOconvert_from27_to_3.local_orientations.
-        'kernels': ['numba>=0.61'],
         # Optional heavy backends. cupy is imported lazily inside
-        # pymiam.analysis.granulo_cupy, and vtk/mayavi inside pymiam.io and
-        # pymiam.vizu: these must stay optional.
-        'gpu': ['cupy'],
-        'vizu': ['vtk', 'mayavi'],
+        "gpu": ["cupy"],
+        "vizu": ["vtk", "pyvista"],
     },
 )

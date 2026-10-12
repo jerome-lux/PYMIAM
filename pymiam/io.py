@@ -916,8 +916,8 @@ def describe_environment():
     Gauss-Seidel smoothing it was the source of the problem; even
     reproducible, it documents how the run was done.
 
-    No optional dependency is imported at module level: if `numba`
-    is absent, ``null`` is written instead of raising.
+    ``numba`` is a required dependency; if it is somehow unavailable,
+    ``null`` is written instead of raising.
     """
     numba_version = None
     numba_threads = None

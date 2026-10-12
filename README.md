@@ -42,13 +42,12 @@ Requires Python >= 3.9.
 pip install -e .
 ```
 
-Core dependencies (`numpy`, `scipy`, `scikit-image`, `h5py`) are
-installed automatically. Optional extras:
+Core dependencies (`numpy`, `scipy`, `scikit-image`, `h5py`, `numba`)
+are installed automatically. Optional extras:
 
 ```bash
-pip install -e .[kernels]   # numba — CPU accelerated kernels
 pip install -e .[gpu]       # cupy  — GPU (_cupy) variants
-pip install -e .[vizu]      # vtk, mayavi, pyvista — visualization
+pip install -e .[vizu]      # vtk, pyvista — visualization
 ```
 
 Optional dependencies are imported lazily: a missing one only disables

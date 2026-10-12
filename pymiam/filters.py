@@ -28,15 +28,7 @@ import numpy as np
 # in pymiam.ops; filters only builds higher-level filters on top of them.
 from pymiam import ops
 
-# numba is an optional dependency (extras_require['kernels']):
-# imported under a guard so that the rest of the module -- and
-# `import pymiam` -- keep working without it. The diffusion
-# kernels are compiled only when numba is available.
-try:
-    from numba import njit, prange
-except ImportError:  # pragma: no cover - depends on the environment
-    njit = None
-    prange = None
+from numba import njit, prange
 
 # scalar libm functions used inside the compiled kernels (stdlib,
 # always available; numba compiles them to the scalar calls)
@@ -59,218 +51,216 @@ _SQRT2 = 1.4142135623730951
 _CURV_EPS = 1.0e-8
 
 
-if njit is not None:
+# -----------------------------------------------------------------------
+# Anisotropic diffusion kernels (numba)
+# -----------------------------------------------------------------------
+#
+# The kernels walk the image with flat (C-order) indices: `src` and
+# `dst` are 1-D views of the double buffer and `shape` holds the
+# per-axis sizes, from which the per-axis coordinates are unraveled
+# and the image borders detected.
 
-    # -----------------------------------------------------------------------
-    # Anisotropic diffusion kernels (numba)
-    # -----------------------------------------------------------------------
-    #
-    # The kernels walk the image with flat (C-order) indices: `src` and
-    # `dst` are 1-D views of the double buffer and `shape` holds the
-    # per-axis sizes, from which the per-axis coordinates are unraveled
-    # and the image borders detected.
+@njit(inline="always", cache=True, error_model="numpy")
+def _conductance(delta, kappa, option):
+    """Conduction function c(x), x = delta / kappa: how strongly a
+    gradient of size `delta` conducts the diffusion. The three
+    options are the Perona-Malik equations 1 and 2 and Tukey's
+    biweight (see the `anisotropic_diffusion` docstring)."""
+    if option == _PM_TUKEY:
+        cutoff = kappa * _SQRT2
+        if delta <= cutoff and delta >= -cutoff:
+            x = delta / cutoff
+            return 0.5 * (1.0 - x * x) * (1.0 - x * x)
+        return 0.0
+    x = delta / kappa
+    if option == _PM_INV:
+        return 1.0 / (1.0 + x * x)
+    return exp(-x * x)
 
-    @njit(inline="always", cache=True, error_model="numpy")
-    def _conductance(delta, kappa, option):
-        """Conduction function c(x), x = delta / kappa: how strongly a
-        gradient of size `delta` conducts the diffusion. The three
-        options are the Perona-Malik equations 1 and 2 and Tukey's
-        biweight (see the `anisotropic_diffusion` docstring)."""
-        if option == _PM_TUKEY:
-            cutoff = kappa * _SQRT2
-            if delta <= cutoff and delta >= -cutoff:
-                x = delta / cutoff
-                return 0.5 * (1.0 - x * x) * (1.0 - x * x)
-            return 0.0
-        x = delta / kappa
-        if option == _PM_INV:
-            return 1.0 / (1.0 + x * x)
-        return exp(-x * x)
+@njit(inline="always", cache=True, error_model="numpy")
+def _pm_step_impl(dst, src, shape, dt, kappa, option, spacing, stride):
+    """One Perona-Malik update: dst = src + dt * div(c * grad src).
 
-    @njit(inline="always", cache=True, error_model="numpy")
-    def _pm_step_impl(dst, src, shape, dt, kappa, option, spacing, stride):
-        """One Perona-Malik update: dst = src + dt * div(c * grad src).
+    The flux through the face between two adjacent voxels is
+    (c(delta) / spacing) * delta -- the discretization of the
+    MedPy reference implementation -- and the divergence at a
+    voxel is the difference between the outgoing and the incoming
+    flux, so the image border is zero-flux (Neumann). `src` is
+    frozen: every voxel is updated from the same snapshot, which
+    makes the result independent of the traversal order (the
+    parallel run is bit-identical to the serial one).
+    """
+    ndim = shape.shape[0]
+    for flat in prange(src.size):
+        # per-axis coordinates of the flat index (C order:
+        # flat = sum_ax idx[ax] * stride[ax]). Computed directly
+        # from `flat`: numba's parfors pass rejects a running
+        # remainder copied from the parallel loop index.
+        idx = np.empty(ndim, np.int64)
+        for ax in range(ndim):
+            idx[ax] = (flat // stride[ax]) % shape[ax]
 
-        The flux through the face between two adjacent voxels is
-        (c(delta) / spacing) * delta -- the discretization of the
-        MedPy reference implementation -- and the divergence at a
-        voxel is the difference between the outgoing and the incoming
-        flux, so the image border is zero-flux (Neumann). `src` is
-        frozen: every voxel is updated from the same snapshot, which
-        makes the result independent of the traversal order (the
-        parallel run is bit-identical to the serial one).
-        """
-        ndim = shape.shape[0]
-        for flat in prange(src.size):
-            # per-axis coordinates of the flat index (C order:
-            # flat = sum_ax idx[ax] * stride[ax]). Computed directly
-            # from `flat`: numba's parfors pass rejects a running
-            # remainder copied from the parallel loop index.
-            idx = np.empty(ndim, np.int64)
-            for ax in range(ndim):
-                idx[ax] = (flat // stride[ax]) % shape[ax]
+        val = src[flat]
+        div = 0.0
+        for ax in range(ndim):
+            s = stride[ax]
+            sp = spacing[ax]
+            # flux leaving the voxel through the + face
+            if idx[ax] + 1 < shape[ax]:
+                delta = src[flat + s] - val
+                div += _conductance(delta, kappa, option) / sp * delta
+            # flux entering the voxel through the - face
+            if idx[ax] > 0:
+                delta = val - src[flat - s]
+                div -= _conductance(delta, kappa, option) / sp * delta
 
-            val = src[flat]
-            div = 0.0
-            for ax in range(ndim):
-                s = stride[ax]
-                sp = spacing[ax]
-                # flux leaving the voxel through the + face
-                if idx[ax] + 1 < shape[ax]:
-                    delta = src[flat + s] - val
-                    div += _conductance(delta, kappa, option) / sp * delta
-                # flux entering the voxel through the - face
-                if idx[ax] > 0:
-                    delta = val - src[flat - s]
-                    div -= _conductance(delta, kappa, option) / sp * delta
+        dst[flat] = val + dt * div
 
-            dst[flat] = val + dt * div
+@njit(inline="always", cache=True, error_model="numpy")
+def _curv_step_impl(dst, src, shape, dt, kappa, option, spacing,
+                    stride):
+    """One curvature-driven update with a conductance factor:
 
-    @njit(inline="always", cache=True, error_model="numpy")
-    def _curv_step_impl(dst, src, shape, dt, kappa, option, spacing,
+        dst = src + dt * c(|grad I| / kappa) *
+                  (lap(I) - (grad I . H . grad I) / |grad I|^2)
+
+    where H is the Hessian: the parenthesis is
+    |grad I| * div(grad I / |grad I|), the mean-curvature speed,
+    so the image is smoothed along the level lines. Derivatives are
+    central differences on a replicated (clamped) boundary, so the
+    border is diffused like the interior. `src` is frozen (Jacobi
+    pass): the parallel run is bit-identical to the serial one.
+    """
+    ndim = shape.shape[0]
+    for flat in prange(src.size):
+        # per-axis coordinates of the flat index (C order:
+        # flat = sum_ax idx[ax] * stride[ax]). Computed directly
+        # from `flat`: numba's parfors pass rejects a running
+        # remainder copied from the parallel loop index.
+        idx = np.empty(ndim, np.int64)
+        for ax in range(ndim):
+            idx[ax] = (flat // stride[ax]) % shape[ax]
+
+        val = src[flat]
+
+        # central first derivatives, Laplacian and diagonal of the
+        # Hessian along every axis
+        g = np.empty(ndim, np.float64)
+        hess = np.empty(ndim, np.float64)
+        lap = 0.0
+        for ax in range(ndim):
+            s = stride[ax]
+            sp = spacing[ax]
+            back = src[flat - s] if idx[ax] > 0 else val
+            fwd = src[flat + s] if idx[ax] + 1 < shape[ax] else val
+            g[ax] = (fwd - back) / (2.0 * sp)
+            hess[ax] = (fwd + back - 2.0 * val) / (sp * sp)
+            lap += hess[ax]
+
+        gnorm2 = 0.0
+        for ax in range(ndim):
+            gnorm2 += g[ax] * g[ax]
+
+        # grad I . H . grad I = sum_i g_i^2 I_ii
+        #                       + 2 sum_{i<j} g_i g_j I_ij
+        hg = 0.0
+        for ax in range(ndim):
+            hg += g[ax] * g[ax] * hess[ax]
+        for ax in range(ndim):
+            for ay in range(ax + 1, ndim):
+                # clamped neighbours: a +1 offset can only
+                # exceed the top of the axis, a -1 offset can
+                # only underflow the bottom
+                jaxp = idx[ax] + 1
+                if jaxp >= shape[ax]:
+                    jaxp = shape[ax] - 1
+                jaxm = idx[ax] - 1
+                if jaxm < 0:
+                    jaxm = 0
+                jayp = idx[ay] + 1
+                if jayp >= shape[ay]:
+                    jayp = shape[ay] - 1
+                jaym = idx[ay] - 1
+                if jaym < 0:
+                    jaym = 0
+                sax = (jaxp - idx[ax]) * stride[ax]
+                saxm = (jaxm - idx[ax]) * stride[ax]
+                sayp = (jayp - idx[ay]) * stride[ay]
+                saym = (jaym - idx[ay]) * stride[ay]
+                # I_ij = (I(p+i+j) - I(p+i-j) - I(p-i+j)
+                #         + I(p-i-j)) / (4 s_i s_j)
+                ppp = src[flat + sax + sayp]
+                ppm = src[flat + sax + saym]
+                pip = src[flat + saxm + sayp]
+                pii = src[flat + saxm + saym]
+                ixy = (ppp - ppm - pip + pii) / (
+                    4.0 * spacing[ax] * spacing[ay])
+                hg += 2.0 * g[ax] * g[ay] * ixy
+
+        speed = lap - hg / (gnorm2 + _CURV_EPS)
+        dst[flat] = val + dt * _conductance(
+            sqrt(gnorm2), kappa, option) * speed
+
+def _pm_kernel_parallel(dst, src, shape, dt, kappa, option, spacing,
                         stride):
-        """One curvature-driven update with a conductance factor:
+    """One Perona-Malik anisotropic-diffusion step (parallel build).
 
-            dst = src + dt * c(|grad I| / kappa) *
-                      (lap(I) - (grad I . H . grad I) / |grad I|^2)
-
-        where H is the Hessian: the parenthesis is
-        |grad I| * div(grad I / |grad I|), the mean-curvature speed,
-        so the image is smoothed along the level lines. Derivatives are
-        central differences on a replicated (clamped) boundary, so the
-        border is diffused like the interior. `src` is frozen (Jacobi
-        pass): the parallel run is bit-identical to the serial one.
-        """
-        ndim = shape.shape[0]
-        for flat in prange(src.size):
-            # per-axis coordinates of the flat index (C order:
-            # flat = sum_ax idx[ax] * stride[ax]). Computed directly
-            # from `flat`: numba's parfors pass rejects a running
-            # remainder copied from the parallel loop index.
-            idx = np.empty(ndim, np.int64)
-            for ax in range(ndim):
-                idx[ax] = (flat // stride[ax]) % shape[ax]
-
-            val = src[flat]
-
-            # central first derivatives, Laplacian and diagonal of the
-            # Hessian along every axis
-            g = np.empty(ndim, np.float64)
-            hess = np.empty(ndim, np.float64)
-            lap = 0.0
-            for ax in range(ndim):
-                s = stride[ax]
-                sp = spacing[ax]
-                back = src[flat - s] if idx[ax] > 0 else val
-                fwd = src[flat + s] if idx[ax] + 1 < shape[ax] else val
-                g[ax] = (fwd - back) / (2.0 * sp)
-                hess[ax] = (fwd + back - 2.0 * val) / (sp * sp)
-                lap += hess[ax]
-
-            gnorm2 = 0.0
-            for ax in range(ndim):
-                gnorm2 += g[ax] * g[ax]
-
-            # grad I . H . grad I = sum_i g_i^2 I_ii
-            #                       + 2 sum_{i<j} g_i g_j I_ij
-            hg = 0.0
-            for ax in range(ndim):
-                hg += g[ax] * g[ax] * hess[ax]
-            for ax in range(ndim):
-                for ay in range(ax + 1, ndim):
-                    # clamped neighbours: a +1 offset can only
-                    # exceed the top of the axis, a -1 offset can
-                    # only underflow the bottom
-                    jaxp = idx[ax] + 1
-                    if jaxp >= shape[ax]:
-                        jaxp = shape[ax] - 1
-                    jaxm = idx[ax] - 1
-                    if jaxm < 0:
-                        jaxm = 0
-                    jayp = idx[ay] + 1
-                    if jayp >= shape[ay]:
-                        jayp = shape[ay] - 1
-                    jaym = idx[ay] - 1
-                    if jaym < 0:
-                        jaym = 0
-                    sax = (jaxp - idx[ax]) * stride[ax]
-                    saxm = (jaxm - idx[ax]) * stride[ax]
-                    sayp = (jayp - idx[ay]) * stride[ay]
-                    saym = (jaym - idx[ay]) * stride[ay]
-                    # I_ij = (I(p+i+j) - I(p+i-j) - I(p-i+j)
-                    #         + I(p-i-j)) / (4 s_i s_j)
-                    ppp = src[flat + sax + sayp]
-                    ppm = src[flat + sax + saym]
-                    pip = src[flat + saxm + sayp]
-                    pii = src[flat + saxm + saym]
-                    ixy = (ppp - ppm - pip + pii) / (
-                        4.0 * spacing[ax] * spacing[ay])
-                    hg += 2.0 * g[ax] * g[ay] * ixy
-
-            speed = lap - hg / (gnorm2 + _CURV_EPS)
-            dst[flat] = val + dt * _conductance(
-                sqrt(gnorm2), kappa, option) * speed
-
-    def _pm_kernel_parallel(dst, src, shape, dt, kappa, option, spacing,
-                            stride):
-        """One Perona-Malik anisotropic-diffusion step (parallel build).
-
-        Thin wrapper compiled with ``parallel=True``; delegates to
-        ``_pm_step_impl``. ``dst``/``src`` are the output/input views,
-        ``dt`` the time step, ``kappa`` the conductivity parameter,
-        ``option`` the conduction-function code, ``spacing`` the voxel
-        spacing and ``stride`` the row stride of the underlying buffer.
-        """
-        _pm_step_impl(dst, src, shape, dt, kappa, option, spacing, stride)
+    Thin wrapper compiled with ``parallel=True``; delegates to
+    ``_pm_step_impl``. ``dst``/``src`` are the output/input views,
+    ``dt`` the time step, ``kappa`` the conductivity parameter,
+    ``option`` the conduction-function code, ``spacing`` the voxel
+    spacing and ``stride`` the row stride of the underlying buffer.
+    """
+    _pm_step_impl(dst, src, shape, dt, kappa, option, spacing, stride)
 
 
-    def _pm_kernel_serial(dst, src, shape, dt, kappa, option, spacing,
+def _pm_kernel_serial(dst, src, shape, dt, kappa, option, spacing,
+                      stride):
+    """One Perona-Malik anisotropic-diffusion step (serial build).
+
+    Thin wrapper compiled with ``parallel=False``; delegates to
+    ``_pm_step_impl`` (see ``_pm_kernel_parallel`` for the arguments).
+    """
+    _pm_step_impl(dst, src, shape, dt, kappa, option, spacing, stride)
+
+
+def _curv_kernel_parallel(dst, src, shape, dt, kappa, option, spacing,
                           stride):
-        """One Perona-Malik anisotropic-diffusion step (serial build).
+    """One mean-curvature diffusion step (parallel build).
 
-        Thin wrapper compiled with ``parallel=False``; delegates to
-        ``_pm_step_impl`` (see ``_pm_kernel_parallel`` for the arguments).
-        """
-        _pm_step_impl(dst, src, shape, dt, kappa, option, spacing, stride)
-
-
-    def _curv_kernel_parallel(dst, src, shape, dt, kappa, option, spacing,
-                              stride):
-        """One mean-curvature diffusion step (parallel build).
-
-        Thin wrapper compiled with ``parallel=True``; delegates to
-        ``_curv_step_impl``. Arguments as in ``_pm_kernel_parallel``.
-        """
-        _curv_step_impl(dst, src, shape, dt, kappa, option, spacing,
-                        stride)
+    Thin wrapper compiled with ``parallel=True``; delegates to
+    ``_curv_step_impl``. Arguments as in ``_pm_kernel_parallel``.
+    """
+    _curv_step_impl(dst, src, shape, dt, kappa, option, spacing,
+                    stride)
 
 
-    def _curv_kernel_serial(dst, src, shape, dt, kappa, option, spacing,
-                            stride):
-        """One mean-curvature diffusion step (serial build).
+def _curv_kernel_serial(dst, src, shape, dt, kappa, option, spacing,
+                        stride):
+    """One mean-curvature diffusion step (serial build).
 
-        Thin wrapper compiled with ``parallel=False``; delegates to
-        ``_curv_step_impl`` (see ``_pm_kernel_parallel`` for the arguments).
-        """
-        _curv_step_impl(dst, src, shape, dt, kappa, option, spacing,
-                        stride)
+    Thin wrapper compiled with ``parallel=False``; delegates to
+    ``_curv_step_impl`` (see ``_pm_kernel_parallel`` for the arguments).
+    """
+    _curv_step_impl(dst, src, shape, dt, kappa, option, spacing,
+                    stride)
 
 
-    # Two distinct Python functions per kernel, not a simple `parallel`
-    # flag passed to njit(): the numba cache index key does not contain
-    # the compile options, and the function name is what keeps them
-    # apart (same pattern as pymiam.local_orientations).
-    _pm_parallel = njit(parallel=True, cache=True, fastmath=False,
-                        nogil=True)(_pm_kernel_parallel)
-    _pm_serial = njit(parallel=False, cache=True, fastmath=False,
-                      nogil=True)(_pm_kernel_serial)
-    _curv_parallel = njit(parallel=True, cache=True, fastmath=False,
-                          nogil=True)(_curv_kernel_parallel)
-    _curv_serial = njit(parallel=False, cache=True, fastmath=False,
-                        nogil=True)(_curv_kernel_serial)
+# Two distinct Python functions per kernel, not a simple `parallel`
+# flag passed to njit(): the numba cache index key does not contain
+# the compile options, and the function name is what keeps them
+# apart (same pattern as pymiam.local_orientations).
+_pm_parallel = njit(parallel=True, cache=True, fastmath=False,
+                    nogil=True)(_pm_kernel_parallel)
+_pm_serial = njit(parallel=False, cache=True, fastmath=False,
+                  nogil=True)(_pm_kernel_serial)
+_curv_parallel = njit(parallel=True, cache=True, fastmath=False,
+                      nogil=True)(_curv_kernel_parallel)
+_curv_serial = njit(parallel=False, cache=True, fastmath=False,
+                    nogil=True)(_curv_kernel_serial)
 
-    del _pm_kernel_parallel, _pm_kernel_serial
-    del _curv_kernel_parallel, _curv_kernel_serial
+del _pm_kernel_parallel, _pm_kernel_serial
+del _curv_kernel_parallel, _curv_kernel_serial
 
 
 def anisotropic_diffusion(img, dt=0.0625, it=10, conductance=2,
@@ -328,11 +318,6 @@ def anisotropic_diffusion(img, dt=0.0625, it=10, conductance=2,
     ndarray
         Diffused image, same shape and dtype as `img`.
 
-    Notes
-    -----
-    Requires numba, an optional dependency of pymiam
-    (`pip install numba`, or `pip install pymiam[kernels]`).
-
     References
     ----------
     .. [1] P. Perona and J. Malik. Scale-space and edge detection
@@ -342,12 +327,6 @@ def anisotropic_diffusion(img, dt=0.0625, it=10, conductance=2,
        anisotropic diffusion. IEEE Transactions on Image Processing,
        7(3):421-432, 1998.
     """
-    if njit is None:
-        raise ImportError(
-            "anisotropic_diffusion requires numba, an optional "
-            "dependency of pymiam: pip install numba "
-            "(or: pip install pymiam[kernels])")
-
     img = np.asarray(img)
     if img.ndim < 1:
         raise ValueError("img must be at least 1-dimensional")
