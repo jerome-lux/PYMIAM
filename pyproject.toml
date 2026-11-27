@@ -1,0 +1,40 @@
+# Build configuration for pymiam (PEP 517 / PEP 621).
+#
+# This file replaces the former setup.py. The build backend stays
+# setuptools: the package is pure Python with no C extensions, so the
+# classic `setuptools.build_meta` frontend is the simplest correct choice.
+
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pymiam"
+version = "1.0"
+description = "Python Module for Image Analysis and Manipulation"
+readme = { file = "README.md", content-type = "text/markdown" }
+authors = [
+    { name = "Jerome Lux", email = "jerome.lux@univ-lr.fr" },
+]
+# Table form (not the PEP 639 SPDX string) so it builds on setuptools < 77.
+license = { text = "GNU General Public License v2 or later (GPLv2+)" }
+requires-python = ">=3.9"
+
+dependencies = [
+    "numpy",
+    "scipy",
+    "scikit-image",
+    "h5py",
+    "numba>=0.61",
+]
+
+# Optional heavy backends, imported lazily inside the functions that use them:
+# a missing extra only disables those functions, never the whole package.
+[project.optional-dependencies]
+gpu = ["cupy"]
+vizu = ["vtk", "pyvista"]
+
+[tool.setuptools]
+# Explicit (not auto-discovered): the repo also holds tests/, examples/ and
+# docs/, so flat-layout discovery would be ambiguous. Package only `pymiam`.
+packages = ["pymiam"]
