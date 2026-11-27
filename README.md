@@ -7,9 +7,11 @@ and a unified image/vector read-write layer.
 
 Heavy primitives are implemented as **Numba** kernels (CPU), with
 optional **CuPy** GPU counterparts (`_cupy` variants) intended to
-return the *same* result as their CPU counterpart — a speed path, not a
-different algorithm.
+return the *same* result as their CPU counterpart.
 
+![Local orientation field (rank 2, `length` mode) of FILLED-PM5S-Etat0 — vector field colored by direction](examples/FIELD-R2-FILLED-PM5S-Etat0-vectors.png)
+
+*Local orientation field (`local_orientation_field`, rank 2, `length` mode): the smoothed eigenvector field rendered as a VTK vector field — see [`examples/local_orientations.ipynb`](examples/local_orientations.ipynb).*
 
 ## Features
 
